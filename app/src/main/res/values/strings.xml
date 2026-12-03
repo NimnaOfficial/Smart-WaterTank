@@ -1,3 +1,21 @@
 <resources>
     <string name="app_name">AquaIntel</string>
+    <string name="auth_brand_title">AQUAINTEL</string>
+    <string name="auth_brand_subtitle">Smart Water Control Center</string>
+    <string name="auth_headline">Cloud-Synced Telemetry &amp; Control</string>
+    <string name="auth_description">Sign in with Google to back up your ESP32 server configuration, sync tank consumption trends across devices, and preserve critical leak alerts.</string>
+    <string name="auth_feature_config">Dynamic ESP32 IP &amp; simulation settings synced automatically</string>
+    <string name="auth_feature_trends">Real-time tank trends with offline Room cache resilience</string>
+    <string name="auth_feature_alerts">Per-user isolated leak alerts and command audit trail</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_signing_in">Signing in…</string>
+    <string name="auth_checking_session">Checking session…</string>
+    <string name="auth_error_missing_client_id">Google Sign-In configuration is missing. Please verify Firebase setup.</string>
+    <string name="auth_error_generic">Unable to sign in with Google. Please try again.</string>
+    <string name="settings_account_section">ACCOUNT &amp; CLOUD SYNC</string>
+    <string name="settings_sign_out">Sign Out</string>
+    <string name="settings_signing_out">Signing out…</string>
+    <string name="cloud_status_synced">Cloud Synced</string>
+    <string name="cloud_status_syncing">Syncing…</string>
+    <string name="cloud_status_offline">Local Cache Active</string>
 </resources>

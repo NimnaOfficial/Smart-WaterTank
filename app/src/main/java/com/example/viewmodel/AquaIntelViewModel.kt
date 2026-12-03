@@ -1,11 +1,12 @@
 package com.example.viewmodel
 
-import android.app.Application
 import android.util.Log
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.firebase.AquaFirestoreRepository
+import com.example.data.firebase.CloudSyncState
 import com.example.data.local.ActivityLog
-import com.example.data.local.AquaDatabase
+import com.example.data.local.AquaDao
 import com.example.data.local.TelemetrySnapshot
 import com.example.data.models.SystemMetrics
 import com.example.data.models.TelemetryData
@@ -13,26 +14,35 @@ import com.example.data.preferences.AppConfig
 import com.example.data.preferences.AppPreferencesRepository
 import com.example.network.AquaWebSocketClient
 import com.example.network.ConnectionState
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-class AquaIntelViewModel(application: Application) : AndroidViewModel(application) {
-
-    private val TAG = "AquaIntelVM"
-    private val prefsRepo = AppPreferencesRepository(application)
-    private val db = AquaDatabase.getDatabase(application)
-    private val dao = db.aquaDao()
-    private val wsClient = AquaWebSocketClient()
+class AquaIntelViewModel(
+    private val currentUserId: String,
+    private val userDisplayName: String?,
+    private val prefsRepo: AppPreferencesRepository,
+    private val dao: AquaDao,
+    private val firestoreRepo: AquaFirestoreRepository,
+    private val wsClient: AquaWebSocketClient = AquaWebSocketClient()
+) : ViewModel() {
 
     // --- State Flows ---
     private val _telemetry = MutableStateFlow(TelemetryData())
@@ -64,15 +74,86 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     private val _toastEvents = MutableSharedFlow<String>()
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
-    // Room DB flows
-    val recentSnapshots = dao.getRecentSnapshots()
-    val activityLogs = dao.getRecentLogs()
+    private val _cloudSyncState = MutableStateFlow<CloudSyncState>(CloudSyncState.Loading)
+    val cloudSyncState: StateFlow<CloudSyncState> = _cloudSyncState.asStateFlow()
 
-    // Simulation state
+    // --- Cloud + Local Hybrid Streams (Two-Tier Flow Error Unwrapping) ---
+    private val cloudSnapshotsFlow: StateFlow<List<TelemetrySnapshot>> =
+        firestoreRepo.observeTelemetrySnapshots(currentUserId, limit = 30L)
+            .map { list -> list.map { it.toLocalSnapshot() } }
+            .onEach { _cloudSyncState.value = CloudSyncState.Synced }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val rootError = firestoreError ?: error
+                Log.w(TAG, "Cloud snapshot stream error; falling back to Room cache", rootError)
+                _cloudSyncState.value = CloudSyncState.Error(
+                    rootError.localizedMessage ?: "Cloud sync unavailable (using local cache)"
+                )
+                emit(emptyList())
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = emptyList()
+            )
+
+    private val cloudLogsFlow: StateFlow<List<ActivityLog>> =
+        firestoreRepo.observeActivityLogs(currentUserId, limit = 50L)
+            .map { list -> list.map { it.toLocalLog() } }
+            .onEach { _cloudSyncState.value = CloudSyncState.Synced }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val rootError = firestoreError ?: error
+                Log.w(TAG, "Cloud logs stream error; falling back to Room cache", rootError)
+                _cloudSyncState.value = CloudSyncState.Error(
+                    rootError.localizedMessage ?: "Cloud sync unavailable (using local cache)"
+                )
+                emit(emptyList())
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = emptyList()
+            )
+
+    val recentSnapshots: StateFlow<List<TelemetrySnapshot>> =
+        combine(cloudSnapshotsFlow, dao.getRecentSnapshots()) { cloud, local ->
+            if (cloud.isNotEmpty()) cloud else local
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
+    val activityLogs: StateFlow<List<ActivityLog>> =
+        combine(cloudLogsFlow, dao.getRecentLogs()) { cloud, local ->
+            if (cloud.isNotEmpty()) cloud else local
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
+    // Internal jobs & throttling state
     private var simulationJob: Job? = null
+    private var lastCloudSnapshotTimeMs: Long = 0L
+    private var lastCloudLeakFlag: Boolean? = null
+    private var lastCloudPumpFlag: Boolean? = null
+    private var initializedCloudConfig: Boolean = false
 
     init {
-        // Observe preferences
+        observeLocalPreferences()
+        observeCloudConfig()
+        observeWebSocketMessages()
+    }
+
+    private fun observeLocalPreferences() {
         viewModelScope.launch {
             prefsRepo.appConfig.collect { config ->
                 _appConfig.value = config
@@ -88,8 +169,54 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
+    }
 
-        // Observe WebSocket messages
+    private fun observeCloudConfig() {
+        viewModelScope.launch {
+            firestoreRepo.observeUserConfig(currentUserId)
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "Cloud config stream error", rootError)
+                    _cloudSyncState.value = CloudSyncState.Error(
+                        rootError.localizedMessage ?: "Unable to sync settings"
+                    )
+                }
+                .collect { remoteConfig ->
+                    if (remoteConfig != null) {
+                        _cloudSyncState.value = CloudSyncState.Synced
+                        val local = _appConfig.value
+                        if (remoteConfig.serverIp.isNotBlank() && remoteConfig.serverIp != local.serverIp) {
+                            prefsRepo.updateServerIp(remoteConfig.serverIp)
+                        }
+                        if (remoteConfig.simulationMode != local.simulationMode) {
+                            prefsRepo.updateSimulationMode(remoteConfig.simulationMode)
+                        }
+                    } else if (!initializedCloudConfig) {
+                        initializedCloudConfig = true
+                        val local = _appConfig.value
+                        val result = firestoreRepo.saveUserConfig(
+                            userId = currentUserId,
+                            serverIp = local.serverIp.ifBlank { DEFAULT_SERVER_IP },
+                            simulationMode = local.simulationMode,
+                            displayName = userDisplayName
+                        )
+                        result.onSuccess {
+                            _cloudSyncState.value = CloudSyncState.Synced
+                        }.onFailure { err ->
+                            _cloudSyncState.value = CloudSyncState.Error(
+                                err.localizedMessage ?: "Failed to initialize cloud config"
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun observeWebSocketMessages() {
         viewModelScope.launch {
             wsClient.messages.collect { msg ->
                 parseTelemetry(msg)
@@ -104,6 +231,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
             when (type) {
                 "telemetry" -> {
+                    val previous = _telemetry.value
                     val newData = TelemetryData(
                         waterLevelPct = obj.optDouble("waterLevelPct", 0.0).toFloat(),
                         flowRateLpm = obj.optDouble("flowRateLpm", 0.0).toFloat(),
@@ -116,23 +244,14 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     _telemetry.value = newData
                     _pumpMode.value = if (newData.autoMode) "AUTO" else "MANUAL"
 
-                    // Persist snapshot safely
-                    viewModelScope.launch(Dispatchers.IO) {
-                        try {
-                            dao.insertSnapshot(
-                                TelemetrySnapshot(
-                                    waterLevelPct = newData.waterLevelPct,
-                                    flowRateLpm = newData.flowRateLpm,
-                                    totalLiters = newData.totalLiters,
-                                    pulses = newData.pulses,
-                                    leak = newData.leak,
-                                    pumpOn = newData.pumpOn
-                                )
-                            )
-                        } catch (e: Exception) {
-                            Log.e(TAG, "DB Insert Error: ${e.message}")
-                        }
+                    if (newData.leak && !previous.leak) {
+                        recordActivityLog(
+                            message = "CRITICAL WATER LEAK DETECTED (${newData.pulses} pulses, ${"%.1f".format(newData.flowRateLpm)} L/m)",
+                            type = "LEAK"
+                        )
                     }
+
+                    persistTelemetrySnapshot(newData)
                 }
                 "metrics" -> {
                     _systemMetrics.value = SystemMetrics(
@@ -145,14 +264,10 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                 "command_ack" -> {
                     _isCommandPending.value = false
                     val ackCmd = obj.optString("command", "")
-                    viewModelScope.launch(Dispatchers.IO) {
+                    viewModelScope.launch {
                         _toastEvents.emit("$ackCmd acknowledged")
-                        try {
-                            dao.insertLog(ActivityLog(message = "Command ACK: $ackCmd", type = "COMMAND"))
-                        } catch (e: Exception) {
-                            Log.e(TAG, "DB log insert error: ${e.message}")
-                        }
                     }
+                    recordActivityLog(message = "Command ACK: $ackCmd", type = "COMMAND")
                 }
                 "duty_cycle" -> {
                     _dutyCycleValveOpen.value = obj.optBoolean("valveOpen", false)
@@ -161,8 +276,81 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             }
         } catch (e: Exception) {
             Log.e(TAG, "Parse error: ${e.message}")
-            // Optional: emit an error if data is severely corrupted
-            // viewModelScope.launch { _toastEvents.emit("Data parse error") }
+        }
+    }
+
+    private fun persistTelemetrySnapshot(data: TelemetryData) {
+        // 1. Always cache locally in Room for instant offline access
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                dao.insertSnapshot(
+                    TelemetrySnapshot(
+                        waterLevelPct = data.waterLevelPct,
+                        flowRateLpm = data.flowRateLpm,
+                        totalLiters = data.totalLiters,
+                        pulses = data.pulses,
+                        leak = data.leak,
+                        pumpOn = data.pumpOn
+                    )
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Room snapshot insert error: ${e.message}")
+            }
+        }
+
+        // 2. Sync to Firestore on throttle interval or critical state change
+        val now = System.currentTimeMillis()
+        val stateChanged = (lastCloudLeakFlag != data.leak) || (lastCloudPumpFlag != data.pumpOn)
+        val intervalElapsed = (now - lastCloudSnapshotTimeMs) >= CLOUD_SNAPSHOT_INTERVAL_MS
+
+        if (stateChanged || intervalElapsed) {
+            lastCloudSnapshotTimeMs = now
+            lastCloudLeakFlag = data.leak
+            lastCloudPumpFlag = data.pumpOn
+
+            viewModelScope.launch {
+                val result = firestoreRepo.addTelemetrySnapshot(
+                    userId = currentUserId,
+                    waterLevelPct = data.waterLevelPct,
+                    flowRateLpm = data.flowRateLpm,
+                    totalLiters = data.totalLiters,
+                    pulses = data.pulses,
+                    leakDetected = data.leak,
+                    pumpOn = data.pumpOn
+                )
+                result.onSuccess {
+                    _cloudSyncState.value = CloudSyncState.Synced
+                }.onFailure { err ->
+                    _cloudSyncState.value = CloudSyncState.Error(
+                        err.localizedMessage ?: "Snapshot cached locally (cloud offline)"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun recordActivityLog(message: String, type: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                dao.insertLog(ActivityLog(message = message, type = type))
+            } catch (e: Exception) {
+                Log.e(TAG, "Room log insert error: ${e.message}")
+            }
+        }
+
+        viewModelScope.launch {
+            val result = firestoreRepo.addActivityLog(
+                userId = currentUserId,
+                message = message,
+                type = type
+            )
+            result.onSuccess {
+                _cloudSyncState.value = CloudSyncState.Synced
+            }.onFailure { err ->
+                _cloudSyncState.value = CloudSyncState.Error(
+                    err.localizedMessage ?: "Activity log cached locally (cloud offline)"
+                )
+            }
         }
     }
 
@@ -179,7 +367,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             }
         } else {
             wsClient.sendCommand(command)
-            // Timeout fallback
             viewModelScope.launch {
                 delay(8000)
                 if (_isCommandPending.value && _pendingCommandName.value == command) {
@@ -189,52 +376,95 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                dao.insertLog(ActivityLog(message = "Sent command: $command", type = "COMMAND"))
-            } catch (e: Exception) {
-                Log.e(TAG, "Log insert error: ${e.message}")
-            }
-        }
+        recordActivityLog(message = "Sent command: $command", type = "COMMAND")
     }
 
     private fun handleSimulatedCommand(command: String) {
         val current = _telemetry.value
-        when (command) {
-            "PUMP_ON" -> _telemetry.value = current.copy(pumpOn = true)
-            "PUMP_OFF" -> _telemetry.value = current.copy(pumpOn = false)
+        val updated = when (command) {
+            "PUMP_ON" -> current.copy(pumpOn = true)
+            "PUMP_OFF" -> current.copy(pumpOn = false)
             "MODE_AUTO" -> {
-                _telemetry.value = current.copy(autoMode = true)
                 _pumpMode.value = "AUTO"
+                current.copy(autoMode = true)
             }
             "MODE_MANUAL" -> {
-                _telemetry.value = current.copy(autoMode = false)
                 _pumpMode.value = "MANUAL"
+                current.copy(autoMode = false)
             }
-            "RESET_LEAK" -> _telemetry.value = current.copy(leak = false)
+            "RESET_LEAK" -> current.copy(leak = false)
+            else -> current
         }
+        _telemetry.value = updated
+        persistTelemetrySnapshot(updated)
     }
 
-    // --- Settings Actions ---
+    // --- Settings Actions (Local DataStore + Cloud Firestore Sync) ---
     fun updateServerIp(ip: String) {
+        val cleanIp = ip.trim()
+        if (cleanIp.isEmpty()) {
+            viewModelScope.launch { _toastEvents.emit("Server IP cannot be empty") }
+            return
+        }
         viewModelScope.launch {
-            prefsRepo.updateServerIp(ip)
-            _toastEvents.emit("Server IP updated to $ip")
+            prefsRepo.updateServerIp(cleanIp)
+            val result = firestoreRepo.saveUserConfig(
+                userId = currentUserId,
+                serverIp = cleanIp,
+                simulationMode = _appConfig.value.simulationMode,
+                displayName = userDisplayName
+            )
+            result.onSuccess {
+                _cloudSyncState.value = CloudSyncState.Synced
+                _toastEvents.emit("Server IP synced to cloud: $cleanIp")
+            }.onFailure { err ->
+                _cloudSyncState.value = CloudSyncState.Error(
+                    err.localizedMessage ?: "Saved locally; cloud sync pending"
+                )
+                _toastEvents.emit("Server IP saved locally: $cleanIp")
+            }
         }
     }
 
     fun toggleSimulationMode(enabled: Boolean) {
         viewModelScope.launch {
             prefsRepo.updateSimulationMode(enabled)
+            val result = firestoreRepo.saveUserConfig(
+                userId = currentUserId,
+                serverIp = _appConfig.value.serverIp.ifBlank { DEFAULT_SERVER_IP },
+                simulationMode = enabled,
+                displayName = userDisplayName
+            )
+            result.onSuccess {
+                _cloudSyncState.value = CloudSyncState.Synced
+            }.onFailure { err ->
+                _cloudSyncState.value = CloudSyncState.Error(
+                    err.localizedMessage ?: "Saved locally; cloud sync pending"
+                )
+            }
         }
     }
 
     fun toggleSimulatedLeak(leak: Boolean) {
-        _telemetry.value = _telemetry.value.copy(leak = leak)
+        val updated = _telemetry.value.copy(leak = leak)
+        _telemetry.value = updated
+        if (leak) {
+            recordActivityLog(message = "Simulated water leak alert triggered", type = "LEAK")
+        } else {
+            recordActivityLog(message = "Simulated water leak cleared", type = "INFO")
+        }
+        persistTelemetrySnapshot(updated)
     }
 
     fun setSimulatedWaterLevel(pct: Float) {
-        _telemetry.value = _telemetry.value.copy(waterLevelPct = pct)
+        val updated = _telemetry.value.copy(waterLevelPct = pct.coerceIn(0f, 100f))
+        _telemetry.value = updated
+        persistTelemetrySnapshot(updated)
+    }
+
+    fun prepareForSignOut() {
+        stopSimulation()
+        wsClient.disconnect()
     }
 
     // --- Simulation Engine ---
@@ -243,7 +473,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         wsClient.disconnect()
 
         simulationJob = viewModelScope.launch {
-            _telemetry.value = TelemetryData(
+            val initial = TelemetryData(
                 waterLevelPct = 65f,
                 flowRateLpm = 2.5f,
                 totalLiters = 1250f,
@@ -251,12 +481,14 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                 pumpOn = true,
                 autoMode = true
             )
+            _telemetry.value = initial
             _systemMetrics.value = SystemMetrics(
                 latencyMs = 12,
                 serverUptime = "SIM",
                 connectedClients = 1,
                 uptimeMs = 0
             )
+            persistTelemetrySnapshot(initial)
 
             while (isActive) {
                 delay(2000)
@@ -265,11 +497,13 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     .coerceIn(0f, 100f)
                 val newFlow = (current.flowRateLpm + (Math.random() * 1 - 0.5).toFloat())
                     .coerceIn(0f, 15f)
-                _telemetry.value = current.copy(
+                val next = current.copy(
                     waterLevelPct = newLevel,
                     flowRateLpm = newFlow,
                     totalLiters = current.totalLiters + newFlow * (2f / 60f)
                 )
+                _telemetry.value = next
+                persistTelemetrySnapshot(next)
             }
         }
     }
@@ -283,5 +517,12 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         super.onCleared()
         wsClient.destroy()
         stopSimulation()
+    }
+
+    private companion object {
+        const val TAG = "AquaIntelVM"
+        const val DEFAULT_SERVER_IP = "192.168.1.100"
+        const val STOP_TIMEOUT_MILLIS = 5000L
+        const val CLOUD_SNAPSHOT_INTERVAL_MS = 10_000L
     }
 }
