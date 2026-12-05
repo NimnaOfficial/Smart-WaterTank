@@ -19,7 +19,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.data.firebase.CloudSyncState
 import com.example.data.local.ActivityLog
 import com.example.data.local.TelemetrySnapshot
 import com.example.ui.components.ConsumptionChart
@@ -39,7 +38,6 @@ import java.util.Locale
 fun AnalyticsLogsScreen(
     snapshots: List<TelemetrySnapshot>,
     activityLogs: List<ActivityLog>,
-    cloudSyncState: CloudSyncState = CloudSyncState.Synced,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -53,22 +51,14 @@ fun AnalyticsLogsScreen(
         item {
             GlassmorphicCard(modifier = Modifier.fillMaxWidth()) {
                 Column {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "CONSUMPTION TRENDS",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = ElectricCyan,
-                            letterSpacing = 1.sp
-                        )
-                        CloudSyncStatusChip(cloudSyncState = cloudSyncState)
-                    }
+                    Text(
+                        text = "CONSUMPTION TRENDS",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ElectricCyan,
+                        letterSpacing = 1.sp,
+                        modifier = Modifier.padding(bottom = 12.dp)
+                    )
                     ConsumptionChart(snapshots = snapshots)
                 }
             }

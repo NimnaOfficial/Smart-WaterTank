@@ -20,25 +20,17 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,13 +51,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.R
-import com.example.data.firebase.CloudSyncState
 import com.example.data.preferences.AppConfig
 import com.example.ui.theme.CyberBorder
 import com.example.ui.theme.CyberCardBg
@@ -76,23 +64,17 @@ import com.example.ui.theme.NeonGreen
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import com.example.ui.theme.WarningAmber
 
 @Composable
 fun SettingsModal(
     isOpen: Boolean,
     config: AppConfig,
     isSimulatedLeak: Boolean,
-    userDisplayName: String? = null,
-    userEmail: String? = null,
-    cloudSyncState: CloudSyncState = CloudSyncState.Synced,
-    isSigningOut: Boolean = false,
     onDismiss: () -> Unit,
     onSaveServerIp: (String) -> Unit,
     onToggleSimulation: (Boolean) -> Unit,
     onToggleSimulatedLeak: (Boolean) -> Unit,
     onSimulateWaterLevel: (Float) -> Unit,
-    onSignOut: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
@@ -136,95 +118,7 @@ fun SettingsModal(
                     }
                 }
 
-                Spacer(Modifier.height(20.dp))
-
-                // Account & Firebase Cloud Sync Section
-                SettingsSection(
-                    title = stringResource(R.string.settings_account_section),
-                    icon = Icons.Default.AccountCircle
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = userDisplayName?.takeIf { it.isNotBlank() } ?: "AquaIntel Operator",
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!userEmail.isNullOrBlank()) {
-                                Text(
-                                    text = userEmail,
-                                    fontSize = 12.sp,
-                                    color = TextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.width(12.dp))
-
-                        CloudSyncStatusChip(cloudSyncState = cloudSyncState)
-                    }
-
-                    if (cloudSyncState is CloudSyncState.Error) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = cloudSyncState.message,
-                            fontSize = 12.sp,
-                            color = WarningAmber
-                        )
-                    }
-
-                    Spacer(Modifier.height(14.dp))
-
-                    Button(
-                        onClick = onSignOut,
-                        enabled = !isSigningOut,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("btn_sign_out"),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = ErrorRed.copy(alpha = 0.14f),
-                            contentColor = ErrorRed,
-                            disabledContainerColor = ErrorRed.copy(alpha = 0.06f),
-                            disabledContentColor = ErrorRed.copy(alpha = 0.5f)
-                        )
-                    ) {
-                        if (isSigningOut) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                color = ErrorRed,
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(R.string.settings_signing_out),
-                                fontWeight = FontWeight.Bold
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Logout,
-                                contentDescription = stringResource(R.string.settings_sign_out),
-                                modifier = Modifier.padding(end = 8.dp)
-                            )
-                            Text(
-                                text = stringResource(R.string.settings_sign_out),
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(24.dp))
 
                 SettingsSection(title = "SERVER CONNECTION", icon = Icons.Default.Wifi) {
                     var ipText by remember(config.serverIp) { mutableStateOf(config.serverIp) }
@@ -260,7 +154,7 @@ fun SettingsModal(
                         )
                     ) {
                         Icon(Icons.Default.Save, contentDescription = "Save", modifier = Modifier.padding(end = 8.dp))
-                        Text("Save & Sync IP", fontWeight = FontWeight.Bold)
+                        Text("Save IP", fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -345,7 +239,7 @@ fun SettingsModal(
                     Text(text = "AquaIntel v1.0", fontSize = 15.sp, color = TextPrimary, fontWeight = FontWeight.SemiBold)
                     Text(text = "Smart Water Infrastructure Control Center", fontSize = 13.sp, color = TextMuted)
                     Text(
-                        text = "Real-time WebSocket telemetry backed by Cloud Firestore sync and offline Room caching.",
+                        text = "Enterprise-grade telemetry with real-time WebSocket connectivity and local Room storage.",
                         fontSize = 12.sp,
                         color = TextMuted,
                         modifier = Modifier.padding(top = 4.dp)
@@ -355,52 +249,6 @@ fun SettingsModal(
                 Spacer(Modifier.height(40.dp))
             }
         }
-    }
-}
-
-@Composable
-fun CloudSyncStatusChip(
-    cloudSyncState: CloudSyncState,
-    modifier: Modifier = Modifier
-) {
-    val (icon, label, color) = when (cloudSyncState) {
-        is CloudSyncState.Synced -> Triple(
-            Icons.Default.CloudDone,
-            stringResource(R.string.cloud_status_synced),
-            NeonGreen
-        )
-        is CloudSyncState.Loading -> Triple(
-            Icons.Default.CloudSync,
-            stringResource(R.string.cloud_status_syncing),
-            ElectricCyan
-        )
-        is CloudSyncState.Error -> Triple(
-            Icons.Default.CloudOff,
-            stringResource(R.string.cloud_status_offline),
-            WarningAmber
-        )
-    }
-
-    Row(
-        modifier = modifier
-            .background(color.copy(alpha = 0.12f), CircleShape)
-            .border(1.dp, color.copy(alpha = 0.4f), CircleShape)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = color,
-            modifier = Modifier.size(14.dp)
-        )
-        Text(
-            text = label,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = color
-        )
     }
 }
 

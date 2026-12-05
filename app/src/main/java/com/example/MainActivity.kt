@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,10 +37,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,20 +48,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.credentials.CredentialManager
-import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.lifecycle.viewmodel.initializer
-import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.auth.authStateFlow
-import com.example.auth.signOutGoogle
-import com.example.data.firebase.AquaFirestoreRepository
-import com.example.data.local.AquaDatabase
-import com.example.data.preferences.AppPreferencesRepository
 import com.example.network.ConnectionState
 import com.example.ui.screens.AnalyticsLogsScreen
-import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.EmergencyLeakModal
 import com.example.ui.screens.SettingsModal
@@ -75,12 +63,10 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarningAmber
 import com.example.viewmodel.AquaIntelViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
+
+    private val viewModel: AquaIntelViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,172 +74,106 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AquaIntelTheme {
-                AquaIntelRoot()
-            }
-        }
-    }
-}
+                val context = LocalContext.current
+                val snackbarHostState = remember { SnackbarHostState() }
 
-@Composable
-private fun AquaIntelRoot() {
-    val auth = Firebase.auth
-    val currentUser by auth.authStateFlow()
-        .collectAsStateWithLifecycle(initialValue = auth.currentUser)
+                val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
+                val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+                val systemMetrics by viewModel.systemMetrics.collectAsStateWithLifecycle()
+                val appConfig by viewModel.appConfig.collectAsStateWithLifecycle()
+                val pumpMode by viewModel.pumpMode.collectAsStateWithLifecycle()
+                val isPending by viewModel.isCommandPending.collectAsStateWithLifecycle()
+                val pendingCommandName by viewModel.pendingCommandName.collectAsStateWithLifecycle()
+                val dutyCycleValveOpen by viewModel.dutyCycleValveOpen.collectAsStateWithLifecycle()
+                val dutyCycleSecondsLeft by viewModel.dutyCycleSecondsLeft.collectAsStateWithLifecycle()
 
-    val user = currentUser
-    if (user == null) {
-        AuthScreen(onAuthSuccess = {})
-    } else {
-        key(user.uid) {
-            AquaIntelAuthenticatedContent(currentUser = user)
-        }
-    }
-}
+                val snapshots by viewModel.recentSnapshots.collectAsStateWithLifecycle(initialValue = emptyList())
+                val activityLogs by viewModel.activityLogs.collectAsStateWithLifecycle(initialValue = emptyList())
 
-@Composable
-private fun AquaIntelAuthenticatedContent(currentUser: FirebaseUser) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-    val snackbarHostState = remember { SnackbarHostState() }
+                var selectedTab by remember { mutableStateOf("DASHBOARD") }
+                var isSettingsOpen by remember { mutableStateOf(false) }
 
-    val viewModel: AquaIntelViewModel = viewModel(
-        key = currentUser.uid,
-        factory = viewModelFactory {
-            initializer {
-                val app = checkNotNull(this[APPLICATION_KEY]) {
-                    "APPLICATION_KEY missing from CreationExtras"
+                BackHandler(enabled = isSettingsOpen) {
+                    isSettingsOpen = false
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val firestore = FirebaseFirestore.getInstance(databaseId)
-                val roomDao = AquaDatabase.getDatabase(app).aquaDao()
-                val prefsRepo = AppPreferencesRepository(app)
-                AquaIntelViewModel(
-                    currentUserId = currentUser.uid,
-                    userDisplayName = currentUser.displayName,
-                    prefsRepo = prefsRepo,
-                    dao = roomDao,
-                    firestoreRepo = AquaFirestoreRepository(firestore)
-                )
-            }
-        }
-    )
 
-    val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
-    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
-    val systemMetrics by viewModel.systemMetrics.collectAsStateWithLifecycle()
-    val appConfig by viewModel.appConfig.collectAsStateWithLifecycle()
-    val pumpMode by viewModel.pumpMode.collectAsStateWithLifecycle()
-    val isPending by viewModel.isCommandPending.collectAsStateWithLifecycle()
-    val pendingCommandName by viewModel.pendingCommandName.collectAsStateWithLifecycle()
-    val dutyCycleValveOpen by viewModel.dutyCycleValveOpen.collectAsStateWithLifecycle()
-    val dutyCycleSecondsLeft by viewModel.dutyCycleSecondsLeft.collectAsStateWithLifecycle()
-    val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
-
-    val snapshots by viewModel.recentSnapshots.collectAsStateWithLifecycle()
-    val activityLogs by viewModel.activityLogs.collectAsStateWithLifecycle()
-
-    var selectedTab by remember { mutableStateOf("DASHBOARD") }
-    var isSettingsOpen by remember { mutableStateOf(false) }
-    var isSigningOut by remember { mutableStateOf(false) }
-
-    BackHandler(enabled = isSettingsOpen) {
-        isSettingsOpen = false
-    }
-
-    BackHandler(enabled = !isSettingsOpen && selectedTab != "DASHBOARD") {
-        selectedTab = "DASHBOARD"
-    }
-
-    LaunchedEffect(viewModel) {
-        viewModel.toastEvents.collect { msg ->
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = CyberDarkBg,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            AquaTopBar(
-                connectionState = connectionState,
-                simulationMode = appConfig.simulationMode,
-                onOpenSettings = { isSettingsOpen = true }
-            )
-        },
-        bottomBar = {
-            AquaBottomBar(
-                selectedTab = selectedTab,
-                onTabSelected = { selectedTab = it }
-            )
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            when (selectedTab) {
-                "DASHBOARD" -> {
-                    DashboardScreen(
-                        telemetry = telemetry,
-                        connectionState = connectionState,
-                        systemMetrics = systemMetrics,
-                        appConfig = appConfig,
-                        pumpMode = pumpMode,
-                        isPending = isPending,
-                        pendingCommandName = pendingCommandName,
-                        dutyCycleValveOpen = dutyCycleValveOpen,
-                        dutyCycleSecondsLeft = dutyCycleSecondsLeft,
-                        onDispatchCommand = { cmd -> viewModel.dispatchCommand(cmd) }
-                    )
+                BackHandler(enabled = !isSettingsOpen && selectedTab != "DASHBOARD") {
+                    selectedTab = "DASHBOARD"
                 }
-                "ANALYTICS" -> {
-                    AnalyticsLogsScreen(
-                        snapshots = snapshots,
-                        activityLogs = activityLogs,
-                        cloudSyncState = cloudSyncState
-                    )
+
+                LaunchedEffect(Unit) {
+                    viewModel.toastEvents.collect { msg ->
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }
 
-            EmergencyLeakModal(
-                isVisible = telemetry.leak,
-                pulses = telemetry.pulses,
-                flowRateLpm = telemetry.flowRateLpm,
-                isPending = isPending && pendingCommandName == "RESET_LEAK",
-                onClearLeakCommand = { viewModel.dispatchCommand("RESET_LEAK") }
-            )
-
-            SettingsModal(
-                isOpen = isSettingsOpen,
-                config = appConfig,
-                isSimulatedLeak = telemetry.leak,
-                userDisplayName = currentUser.displayName,
-                userEmail = currentUser.email,
-                cloudSyncState = cloudSyncState,
-                isSigningOut = isSigningOut,
-                onDismiss = { isSettingsOpen = false },
-                onSaveServerIp = { ip -> viewModel.updateServerIp(ip) },
-                onToggleSimulation = { enabled -> viewModel.toggleSimulationMode(enabled) },
-                onToggleSimulatedLeak = { leak -> viewModel.toggleSimulatedLeak(leak) },
-                onSimulateWaterLevel = { pct -> viewModel.setSimulatedWaterLevel(pct) },
-                onSignOut = {
-                    isSigningOut = true
-                    signOutGoogle(
-                        credentialManager = credentialManager,
-                        scope = scope,
-                        onBeforeSignOut = {
-                            isSettingsOpen = false
-                            viewModel.prepareForSignOut()
-                        },
-                        onSignOutComplete = {
-                            isSigningOut = false
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = CyberDarkBg,
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    topBar = {
+                        AquaTopBar(
+                            connectionState = connectionState,
+                            simulationMode = appConfig.simulationMode,
+                            onOpenSettings = { isSettingsOpen = true }
+                        )
+                    },
+                    bottomBar = {
+                        AquaBottomBar(
+                            selectedTab = selectedTab,
+                            onTabSelected = { selectedTab = it }
+                        )
+                    }
+                ) { innerPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    ) {
+                        when (selectedTab) {
+                            "DASHBOARD" -> {
+                                DashboardScreen(
+                                    telemetry = telemetry,
+                                    connectionState = connectionState,
+                                    systemMetrics = systemMetrics,
+                                    appConfig = appConfig,
+                                    pumpMode = pumpMode,
+                                    isPending = isPending,
+                                    pendingCommandName = pendingCommandName,
+                                    dutyCycleValveOpen = dutyCycleValveOpen,
+                                    dutyCycleSecondsLeft = dutyCycleSecondsLeft,
+                                    onDispatchCommand = { cmd -> viewModel.dispatchCommand(cmd) }
+                                )
+                            }
+                            "ANALYTICS" -> {
+                                AnalyticsLogsScreen(
+                                    snapshots = snapshots,
+                                    activityLogs = activityLogs
+                                )
+                            }
                         }
-                    )
+
+                        EmergencyLeakModal(
+                            isVisible = telemetry.leak,
+                            pulses = telemetry.pulses,
+                            flowRateLpm = telemetry.flowRateLpm,
+                            isPending = isPending && pendingCommandName == "RESET_LEAK",
+                            onClearLeakCommand = { viewModel.dispatchCommand("RESET_LEAK") }
+                        )
+
+                        SettingsModal(
+                            isOpen = isSettingsOpen,
+                            config = appConfig,
+                            isSimulatedLeak = telemetry.leak,
+                            onDismiss = { isSettingsOpen = false },
+                            onSaveServerIp = { ip -> viewModel.updateServerIp(ip) },
+                            onToggleSimulation = { enabled -> viewModel.toggleSimulationMode(enabled) },
+                            onToggleSimulatedLeak = { leak -> viewModel.toggleSimulatedLeak(leak) },
+                            onSimulateWaterLevel = { pct -> viewModel.setSimulatedWaterLevel(pct) }
+                        )
+                    }
                 }
-            )
+            }
         }
     }
 }
