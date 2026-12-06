@@ -39,8 +39,12 @@ fun HeroTankTelemetryCard(
         else -> ElectricCyan
     }
 
-    GlassmorphicCard(modifier = modifier.fillMaxWidth()) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    GlassmorphicCard(
+        modifier = modifier.fillMaxWidth(),
+        ambientGlowColor = liquidColor,
+        ambientGlowAlpha = 0.14f
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -50,7 +54,8 @@ fun HeroTankTelemetryCard(
                 StatusBadge(
                     connectionState = uiState.connectionState,
                     watchdogState = uiState.watchdog,
-                    simulationMode = uiState.simulationMode
+                    simulationMode = uiState.simulationMode,
+                    transportMode = uiState.transportMode
                 )
             }
 
@@ -68,7 +73,7 @@ fun HeroTankTelemetryCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 WaterTankVisualizer(
                     levelPercent = telemetry.levelPercent,

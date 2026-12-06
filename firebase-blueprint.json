@@ -1,0 +1,265 @@
+{
+  "entities": {
+    "DeviceRegistry": {
+      "title": "DeviceRegistry",
+      "description": "Parent ownership and ESP32 authorization registry for an AquaIntel IoT v13.0 controller.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Immutable Firebase Auth UID of the Google-signed-in operator who claimed this device."
+        },
+        "authorizedUids": {
+          "type": "array",
+          "description": "Bounded list (max 10) of Firebase Auth UIDs permitted to access live telemetry/commands (ownerUid + ESP32 firmware Auth UID)."
+        },
+        "deviceName": {
+          "type": "string",
+          "description": "Human-readable tank controller label."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() when device was claimed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on registry updates."
+        }
+      },
+      "required": ["ownerUid", "authorizedUids", "deviceName", "createdAt", "updatedAt"]
+    },
+    "LiveTelemetry": {
+      "title": "LiveTelemetry",
+      "description": "Quota-safe flat document mirroring ESP32 Core 1 BC547 probe telemetry and actuator states.",
+      "type": "object",
+      "properties": {
+        "levelPercent": {
+          "type": "integer",
+          "description": "Stepped BC547 conductive probe water level (0, 10, 20, 40, 75, or 100)."
+        },
+        "probes": {
+          "type": "object",
+          "description": "Map of p0 (nullable bool), p1, p2, p3, p4 conductive probe states."
+        },
+        "flowLPM": {
+          "type": "number",
+          "description": "YF-S201 flow rate in liters per minute."
+        },
+        "totalLiters": {
+          "type": "number",
+          "description": "Cumulative liters pumped."
+        },
+        "pulses": {
+          "type": "integer",
+          "description": "Raw YF-S201 Hall-effect pulse count (450 pulses/L)."
+        },
+        "fsmState": {
+          "type": "string",
+          "enum": [
+            "STATE_BOOT",
+            "STATE_IDLE",
+            "STATE_FILLING",
+            "STATE_THROTTLING",
+            "STATE_FULL",
+            "STATE_CRITICAL_LOW",
+            "STATE_DRY_RUN_FAULT",
+            "STATE_MANUAL_OVERRIDE"
+          ],
+          "description": "ESP32 Core 1 FreeRTOS 8-state FSM wire name."
+        },
+        "inValve": { "type": "boolean" },
+        "outValve": { "type": "boolean" },
+        "pump": { "type": "boolean" },
+        "alarm": { "type": "boolean" },
+        "probeFault": { "type": "boolean" },
+        "dryRunFault": { "type": "boolean" },
+        "fullStabilitySec": { "type": "integer" },
+        "dryRunSec": { "type": "integer" },
+        "oledLines": { "type": "array" },
+        "bootSessionId": { "type": "string" },
+        "deviceIp": { "type": "string" },
+        "heartbeatSeq": { "type": "integer" },
+        "uptimeMs": { "type": "integer" },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "levelPercent",
+        "probes",
+        "flowLPM",
+        "totalLiters",
+        "pulses",
+        "fsmState",
+        "inValve",
+        "outValve",
+        "pump",
+        "alarm",
+        "probeFault",
+        "dryRunFault",
+        "fullStabilitySec",
+        "dryRunSec",
+        "oledLines",
+        "bootSessionId",
+        "deviceIp",
+        "heartbeatSeq",
+        "uptimeMs",
+        "updatedAt"
+      ]
+    },
+    "ScadaCommandDoc": {
+      "title": "ScadaCommandDoc",
+      "description": "Single reboot-safe command queue document dispatched from Android to ESP32 Core 0.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "enum": [
+            "IN OPEN",
+            "IN CLOSE",
+            "OUT OPEN",
+            "OUT CLOSE",
+            "PUMP ON",
+            "PUMP OFF",
+            "ALARM ON",
+            "ALARM OFF",
+            "OVERRIDE ON",
+            "AUTO",
+            "RESET",
+            "STOP ALL"
+          ]
+        },
+        "requestId": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "EXECUTED", "REJECTED"]
+        },
+        "targetSessionId": { "type": "string" },
+        "issuedBy": { "type": "string" },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["command", "requestId", "status", "targetSessionId", "issuedBy", "createdAt", "updatedAt"]
+    },
+    "CommandAckDoc": {
+      "title": "CommandAckDoc",
+      "description": "Single command acknowledgment document written by ESP32 Core 0 after processing live/command.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string" },
+        "command": {
+          "type": "string",
+          "enum": [
+            "IN OPEN",
+            "IN CLOSE",
+            "OUT OPEN",
+            "OUT CLOSE",
+            "PUMP ON",
+            "PUMP OFF",
+            "ALARM ON",
+            "ALARM OFF",
+            "OVERRIDE ON",
+            "AUTO",
+            "RESET",
+            "STOP ALL"
+          ]
+        },
+        "accepted": { "type": "boolean" },
+        "reason": { "type": "string" },
+        "fsmState": {
+          "type": "string",
+          "enum": [
+            "STATE_BOOT",
+            "STATE_IDLE",
+            "STATE_FILLING",
+            "STATE_THROTTLING",
+            "STATE_FULL",
+            "STATE_CRITICAL_LOW",
+            "STATE_DRY_RUN_FAULT",
+            "STATE_MANUAL_OVERRIDE"
+          ]
+        },
+        "processedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["requestId", "command", "accepted", "reason", "fsmState", "processedAt"]
+    },
+    "CriticalSafetyEvent": {
+      "title": "CriticalSafetyEvent",
+      "description": "Immutable cloud audit record for critical safety incidents (Dry-Run, Probe Fault, Critical Low, STOP ALL, RESET).",
+      "type": "object",
+      "properties": {
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "STATE_DRY_RUN_FAULT",
+            "PROBE_WIRING_FAULT",
+            "STATE_CRITICAL_LOW",
+            "STOP ALL",
+            "RESET"
+          ]
+        },
+        "message": { "type": "string" },
+        "fsmState": { "type": "string" },
+        "levelPercent": { "type": "integer" },
+        "flowLPM": { "type": "number" },
+        "bootSessionId": { "type": "string" },
+        "issuedBy": { "type": "string" },
+        "authorizedUids": { "type": "array" },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "eventType",
+        "message",
+        "fsmState",
+        "levelPercent",
+        "flowLPM",
+        "bootSessionId",
+        "issuedBy",
+        "authorizedUids",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceRegistry" },
+      "description": "Device ownership and authorized UID allowlist (Google operator + ESP32 firmware UID)."
+    },
+    "/devices/{deviceId}/live/telemetry": {
+      "schema": { "$ref": "#/entities/LiveTelemetry" },
+      "description": "Flat live telemetry snapshot updated by ESP32 every 5s (or Cloud Loopback QA test)."
+    },
+    "/devices/{deviceId}/live/command": {
+      "schema": { "$ref": "#/entities/ScadaCommandDoc" },
+      "description": "Single reboot-safe command slot polled/streamed by ESP32 Core 0."
+    },
+    "/devices/{deviceId}/live/command_ack": {
+      "schema": { "$ref": "#/entities/CommandAckDoc" },
+      "description": "Single command ACK slot reconciled by requestId in the Android app."
+    },
+    "/devices/{deviceId}/events/{eventId}": {
+      "schema": { "$ref": "#/entities/CriticalSafetyEvent" },
+      "description": "Immutable cloud audit trail for critical safety faults and master emergency commands."
+    }
+  }
+}

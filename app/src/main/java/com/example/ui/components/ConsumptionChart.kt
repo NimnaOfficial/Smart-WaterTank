@@ -2,7 +2,6 @@ package com.example.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -42,9 +42,7 @@ import com.example.data.local.TelemetrySnapshot
 import com.example.data.models.FsmState
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.OledHairline
-import com.example.ui.theme.OledTileActive
-import com.example.ui.theme.OledTileLocked
+import com.example.ui.theme.OledSoftFill
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
@@ -56,9 +54,10 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Interactive OLED Precision Stepped-Level & YF-S201 Flow Chart:
+ * 3.0 Pure-Black Borderless Stepped-Level & YF-S201 Flow Chart:
+ * - Floats directly on #000000 with zero box outlines or borders
  * - Fixed 0–100% Y-axis aligned to BC547 conductive probe checkpoints (0 / 20 / 40 / 75 / 100%)
- * - Zero per-frame Path allocations (pre-allocated remember { Path() } reset per draw)
+ * - Pre-allocated reusable Path objects (zero per-frame GC allocations)
  * - Touch & drag scrubbing crosshair displaying exact timestamp, level %, flow L/m, and FSM state
  */
 @Composable
@@ -69,10 +68,18 @@ fun ConsumptionChart(
     if (snapshots.isEmpty()) {
         Box(
             modifier = modifier
-                .height(190.dp)
+                .height(176.dp)
                 .fillMaxWidth()
-                .background(OledTileLocked, RoundedCornerShape(14.dp))
-                .border(1.dp, OledHairline, RoundedCornerShape(14.dp)),
+                .drawBehind {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                ElectricCyan.copy(alpha = 0.08f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+                },
             contentAlignment = Alignment.Center
         ) {
             Text(
@@ -89,11 +96,9 @@ fun ConsumptionChart(
     val guideSteps = remember { listOf(100, 75, 40, 20, 0) }
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
 
-    // Pre-allocated Path objects to prevent per-frame GC churn
     val levelPath = remember { Path() }
     val fillPath = remember { Path() }
 
-    // -1 means no active scrub selection (show latest summary pill)
     var selectedIndex by remember { mutableIntStateOf(-1) }
     val clampedIndex = if (selectedIndex in data.indices) selectedIndex else -1
     val inspectedSnap = if (clampedIndex >= 0) data[clampedIndex] else data.last()
@@ -108,22 +113,17 @@ fun ConsumptionChart(
 
     Column(
         modifier = modifier.testTag("consumption_chart"),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Scrubbing Telemetry Inspection Pill (live latest or scrubbed point)
+        // Borderless Scrubbing Telemetry Inspection Pill
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(
-                    color = if (clampedIndex >= 0) OledTileActive else OledTileLocked,
-                    shape = RoundedCornerShape(12.dp)
+                    color = if (clampedIndex >= 0) ElectricCyan.copy(alpha = 0.14f) else OledSoftFill,
+                    shape = RoundedCornerShape(999.dp)
                 )
-                .border(
-                    width = 1.dp,
-                    color = if (clampedIndex >= 0) ElectricCyan.copy(alpha = 0.5f) else OledHairline,
-                    shape = RoundedCornerShape(12.dp)
-                )
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .padding(horizontal = 14.dp, vertical = 8.dp)
                 .testTag("chart_scrub_tooltip"),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -156,7 +156,7 @@ fun ConsumptionChart(
             Text(
                 text = inspectedFsm.shortLabel,
                 style = MaterialTheme.typography.labelSmall,
-                fontSize = 9.sp,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = fsmStateColor(inspectedFsm)
             )
@@ -177,7 +177,7 @@ fun ConsumptionChart(
                         drawCircle(ElectricCyan, radius = size.minDimension / 2f)
                     }
                     Text(
-                        text = "Probe Level (0–100%)",
+                        text = "Water Level (0–100%)",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -207,10 +207,9 @@ fun ConsumptionChart(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(176.dp),
+                .height(182.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Fixed Y-axis BC547 checkpoint labels
             Column(
                 modifier = Modifier
                     .width(36.dp)
@@ -243,7 +242,7 @@ fun ConsumptionChart(
                     }
                     .pointerInput(data) {
                         detectHorizontalDragGestures(
-                            onDragEnd = { /* Keep last inspected sample visible until tapped again */ },
+                            onDragEnd = {},
                             onHorizontalDrag = { change, _ ->
                                 change.consume()
                                 if (data.size <= 1) {
@@ -262,13 +261,13 @@ fun ConsumptionChart(
                 val h = size.height
                 val stepX = if (data.size > 1) w / (data.size - 1) else w
 
-                // Horizontal checkpoint gridlines (fixed 0–100%)
+                // Soft checkpoint reference guides
                 guideSteps.forEach { pct ->
                     val y = h * (1f - pct / 100f)
                     val lineColor = when (pct) {
-                        100 -> SuccessGreen.copy(alpha = 0.35f)
-                        20 -> ErrorRed.copy(alpha = 0.35f)
-                        else -> OledHairline
+                        100 -> SuccessGreen.copy(alpha = 0.28f)
+                        20 -> ErrorRed.copy(alpha = 0.28f)
+                        else -> Color.White.copy(alpha = 0.08f)
                     }
                     drawLine(
                         color = lineColor,
@@ -290,7 +289,7 @@ fun ConsumptionChart(
                             brush = Brush.verticalGradient(
                                 listOf(
                                     SuccessGreen.copy(alpha = if (isHighlighted) 0.9f else 0.5f),
-                                    SuccessGreen.copy(alpha = 0.12f)
+                                    SuccessGreen.copy(alpha = 0.10f)
                                 )
                             ),
                             topLeft = Offset(x.coerceIn(0f, (w - barWidth).coerceAtLeast(0f)), h - barH),
@@ -300,7 +299,7 @@ fun ConsumptionChart(
                     }
                 }
 
-                // Stepped probe level polyline + subtle gradient under-fill (reused Path objects)
+                // Stepped probe level polyline + luminous gradient under-fill
                 if (data.size >= 2) {
                     levelPath.reset()
                     fillPath.reset()
@@ -326,7 +325,7 @@ fun ConsumptionChart(
                     drawPath(
                         path = fillPath,
                         brush = Brush.verticalGradient(
-                            colors = listOf(ElectricCyan.copy(alpha = 0.16f), Color.Transparent),
+                            colors = listOf(ElectricCyan.copy(alpha = 0.18f), Color.Transparent),
                             startY = 0f,
                             endY = h
                         )

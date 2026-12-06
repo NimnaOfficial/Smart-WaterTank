@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -23,9 +24,7 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-enum class ConnectionState { CONNECTING, CONNECTED, DISCONNECTED, ERROR }
-
-class AquaWebSocketClient {
+class AquaWebSocketClient : AquaTransport {
 
     private val client = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS) // ESP32 Core 0 friendly ping cadence (6s watchdog handles fast drop detection)
@@ -51,10 +50,12 @@ class AquaWebSocketClient {
     private val requestSeq = AtomicInteger(1000)
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
-    val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+    override val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
     private val _messages = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = _messages.receiveAsFlow()
+
+    override val events: Flow<TransportEvent> = messages.map { TransportEvent.RawJsonMessage(it) }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -185,7 +186,11 @@ class AquaWebSocketClient {
         }
     }
 
-    fun disconnect() {
+    override suspend fun sendCommand(command: String, targetSessionId: String): String? {
+        return sendCommand(command)
+    }
+
+    override fun disconnect() {
         synchronized(connectionLock) {
             intentionalDisconnect = true
             activeEndpoint = null
@@ -220,7 +225,7 @@ class AquaWebSocketClient {
         }
     }
 
-    fun destroy() {
+    override fun destroy() {
         disconnect()
         scope.cancel()
     }

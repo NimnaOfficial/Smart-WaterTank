@@ -5,6 +5,23 @@ import androidx.compose.runtime.Immutable
 
 private const val TAG_TELEMETRY = "AquaTelemetry"
 
+enum class TransportMode(
+    val wireName: String,
+    val shortLabel: String
+) {
+    FIREBASE_CLOUD("FIREBASE_CLOUD", "Cloud"),
+    LOCAL_WEBSOCKET("LOCAL_WEBSOCKET", "Local LAN"),
+    SIMULATOR("SIMULATOR", "Simulator");
+
+    companion object {
+        fun fromWire(raw: String?): TransportMode {
+            if (raw.isNullOrBlank()) return FIREBASE_CLOUD
+            return entries.firstOrNull { it.wireName.equals(raw.trim(), ignoreCase = true) }
+                ?: FIREBASE_CLOUD
+        }
+    }
+}
+
 enum class FsmState(
     val wireName: String,
     val shortLabel: String,
@@ -231,7 +248,9 @@ data class TelemetryData(
     val oledLines: List<String> = listOf("AQUAINTEL v13.0", "AWAITING ESP32..."),
     val timestamp: Long = 0L,
     val bootSessionId: String = "",
-    val deviceIp: String = ""
+    val deviceIp: String = "",
+    val heartbeatSeq: Long = 0L,
+    val uptimeMs: Long = 0L
 ) {
     fun hasEffectiveProbeFault(useFiveProbes: Boolean): Boolean {
         return probeFault || probes.hasImpossibleWiringFault(useFiveProbes)
@@ -444,6 +463,59 @@ object ScadaSafetyEngine {
         val line1 = "${fsm.shortLabel}: $levelPct% ${"%.1f".format(flowLpm)}L/m"
         val line2 = "IN:${if (inValve) "ON" else "OFF"} PMP:${if (pump) "ON" else "OFF"} OUT:${if (outValve) "ON" else "OFF"}"
         return listOf(line1, line2)
+    }
+
+    /**
+     * Cache-safe Cloud Firestore Watchdog filter:
+     * - Cached snapshots (isFromCache == true) MUST NEVER reset the Offline Watchdog or clear offline state.
+     * - Server-confirmed snapshots advance the watchdog when it is the first server telemetry in this session,
+     *   when heartbeatSeq strictly increments, when bootSessionId changes (ESP32 reboot), or when live payload
+     *   fields genuinely changed.
+     */
+    fun shouldAcceptCloudTelemetryForWatchdog(
+        isFromCache: Boolean,
+        previousServerTelemetry: TelemetryData?,
+        incoming: TelemetryData
+    ): Boolean {
+        if (isFromCache) return false
+        if (previousServerTelemetry == null) return true
+        if (incoming.heartbeatSeq > previousServerTelemetry.heartbeatSeq) return true
+        if (incoming.bootSessionId.isNotEmpty() && incoming.bootSessionId != previousServerTelemetry.bootSessionId) {
+            return true
+        }
+        return incoming.levelPercent != previousServerTelemetry.levelPercent ||
+            incoming.probes != previousServerTelemetry.probes ||
+            incoming.flowLPM != previousServerTelemetry.flowLPM ||
+            incoming.totalLiters != previousServerTelemetry.totalLiters ||
+            incoming.pulses != previousServerTelemetry.pulses ||
+            incoming.fsmState != previousServerTelemetry.fsmState ||
+            incoming.inValve != previousServerTelemetry.inValve ||
+            incoming.outValve != previousServerTelemetry.outValve ||
+            incoming.pump != previousServerTelemetry.pump ||
+            incoming.alarm != previousServerTelemetry.alarm ||
+            incoming.probeFault != previousServerTelemetry.probeFault ||
+            incoming.dryRunFault != previousServerTelemetry.dryRunFault ||
+            incoming.fullStabilitySec != previousServerTelemetry.fullStabilitySec ||
+            incoming.dryRunSec != previousServerTelemetry.dryRunSec ||
+            incoming.oledLines != previousServerTelemetry.oledLines ||
+            incoming.deviceIp != previousServerTelemetry.deviceIp
+    }
+
+    /**
+     * Validates incoming command ACKs against the currently pending command requestId so stale
+     * or mismatched Firestore/WebSocket ACKs never prematurely unlock buttons or show wrong toasts.
+     */
+    fun shouldProcessCommandAck(
+        pendingRequestId: String?,
+        pendingCommand: String?,
+        ackRequestId: String,
+        ackCommand: String
+    ): Boolean {
+        if (pendingCommand.isNullOrBlank()) return false
+        if (pendingRequestId != null && ackRequestId.isNotEmpty()) {
+            return ackRequestId == pendingRequestId
+        }
+        return ackCommand.equals(pendingCommand, ignoreCase = true)
     }
 }
 

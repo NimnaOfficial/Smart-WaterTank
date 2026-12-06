@@ -3,50 +3,68 @@ package com.example.ui.components
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.example.ui.theme.OledHairline
-import com.example.ui.theme.OledSurfaceL1
 
 /**
- * OLED Precision Telemetry Level-1 Surface Card:
- * - True #0E1116 tonal elevation on #000000 OLED canvas
- * - Crisp 1.dp hairline border (#FFFFFF @ 8% alpha by default)
- * - Standardized 20.dp hero card radius & 16.dp internal padding on the 8.dp spatial grid
+ * 3.0 Pure-Black Borderless Section Container:
+ * - Zero box boundaries, zero hairline strokes, zero elevated card frames.
+ * - Sections float directly on #000000 separated by generous whitespace and
+ *   optional draw-phase radial ambient aquatic glow (zero layout recomposition).
  */
 @Composable
 fun GlassmorphicCard(
     modifier: Modifier = Modifier,
-    containerColor: Color = OledSurfaceL1,
-    borderColor: Color = OledHairline,
-    cornerRadius: Dp = 20.dp,
-    contentPadding: PaddingValues = PaddingValues(16.dp),
+    containerColor: Color = Color.Transparent,
+    borderColor: Color = Color.Transparent,
+    cornerRadius: Dp = 0.dp,
+    contentPadding: PaddingValues = PaddingValues(vertical = 2.dp),
+    ambientGlowColor: Color = Color.Transparent,
+    ambientGlowAlpha: Float = 0.12f,
     content: @Composable () -> Unit
 ) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(cornerRadius),
-        color = containerColor,
-        border = BorderStroke(1.dp, borderColor),
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp
+    val effectiveGlow = when {
+        ambientGlowColor != Color.Transparent -> ambientGlowColor
+        borderColor != Color.Transparent && borderColor.alpha > 0.25f -> borderColor
+        else -> Color.Transparent
+    }
+
+    Box(
+        modifier = modifier
+            .drawBehind {
+                if (effectiveGlow != Color.Transparent) {
+                    val radius = maxOf(size.width, size.height) * 0.72f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                effectiveGlow.copy(alpha = ambientGlowAlpha),
+                                effectiveGlow.copy(alpha = ambientGlowAlpha * 0.35f),
+                                Color.Transparent
+                            ),
+                            center = Offset(size.width * 0.5f, size.height * 0.35f),
+                            radius = radius.coerceAtLeast(1f)
+                        ),
+                        radius = radius,
+                        center = Offset(size.width * 0.5f, size.height * 0.35f)
+                    )
+                }
+            }
+            .padding(contentPadding)
     ) {
-        Box(modifier = Modifier.padding(contentPadding)) {
-            content()
-        }
+        content()
     }
 }
 

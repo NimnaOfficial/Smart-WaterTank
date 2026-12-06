@@ -2,11 +2,10 @@ package com.example
 
 import android.app.Application
 import android.util.Log
+import com.google.firebase.FirebaseApp
 
 /**
- * Custom Application class that installs a global uncaught exception handler.
- * This prevents silent crashes and ensures the app logs critical errors
- * before terminating gracefully.
+ * Custom Application class initializing Firebase safely and installing a global crash logger.
  */
 class AquaIntelApp : Application() {
 
@@ -15,6 +14,22 @@ class AquaIntelApp : Application() {
     override fun onCreate() {
         super.onCreate()
         installGlobalCrashHandler()
+        initializeFirebaseSafely()
+    }
+
+    private fun initializeFirebaseSafely() {
+        try {
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                val app = FirebaseApp.initializeApp(this)
+                if (app != null) {
+                    Log.d(TAG, "Firebase initialized for project: ${app.options.projectId}")
+                } else {
+                    Log.w(TAG, "FirebaseApp.initializeApp returned null; local LAN/Simulator modes remain available")
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase initialization warning: ${e.message}", e)
+        }
     }
 
     private fun installGlobalCrashHandler() {
@@ -27,14 +42,12 @@ class AquaIntelApp : Application() {
                 Log.e(TAG, "Exception: ${throwable.javaClass.simpleName}: ${throwable.message}")
                 Log.e(TAG, "Stack trace:", throwable)
 
-                // Log the root cause if available
                 throwable.cause?.let { cause ->
                     Log.e(TAG, "Root cause: ${cause.javaClass.simpleName}: ${cause.message}")
                 }
-            } catch (e: Exception) {
-                // If even our handler fails, at least don't hide the original crash
+            } catch (_: Exception) {
+                // Preserve original crash propagation
             } finally {
-                // Delegate to the default handler so the OS can handle the crash report
                 defaultHandler?.uncaughtException(thread, throwable)
             }
         }

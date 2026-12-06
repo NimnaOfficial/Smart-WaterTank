@@ -14,7 +14,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -25,7 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsOff
@@ -53,13 +55,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.models.FsmState
 import com.example.data.models.LedStatus
+import com.example.data.models.TransportMode
 import com.example.data.models.WatchdogState
 import com.example.network.ConnectionState
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.OledHairline
-import com.example.ui.theme.OledTileLocked
+import com.example.ui.theme.OledSoftFill
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
@@ -70,13 +72,23 @@ fun StatusBadge(
     connectionState: ConnectionState,
     watchdogState: WatchdogState,
     simulationMode: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    transportMode: TransportMode = if (simulationMode) TransportMode.SIMULATOR else TransportMode.LOCAL_WEBSOCKET
 ) {
     val (color, label, icon) = when {
+        transportMode == TransportMode.FIREBASE_CLOUD && connectionState == ConnectionState.AUTH_REQUIRED ->
+            Triple(WarningAmber, "AUTH REQ", Icons.Default.Lock)
+        transportMode == TransportMode.FIREBASE_CLOUD && connectionState == ConnectionState.WAITING_HEARTBEAT ->
+            Triple(WarningAmber, "CLOUD WAIT", Icons.Default.CloudQueue)
         watchdogState.isOffline -> Triple(ErrorRed, "OFFLINE", Icons.Default.WifiOff)
-        simulationMode -> Triple(ElectricCyan, "SIM v13.0", Icons.Default.Science)
-        connectionState == ConnectionState.CONNECTED -> Triple(SuccessGreen, "LIVE ESP32", Icons.Default.Wifi)
-        connectionState == ConnectionState.CONNECTING -> Triple(WarningAmber, "CONNECTING", Icons.Default.Sync)
+        transportMode == TransportMode.SIMULATOR || simulationMode ->
+            Triple(ElectricCyan, "SIM v13.0", Icons.Default.Science)
+        transportMode == TransportMode.FIREBASE_CLOUD && connectionState == ConnectionState.CONNECTED ->
+            Triple(SuccessGreen, "CLOUD LIVE", Icons.Default.CloudDone)
+        connectionState == ConnectionState.CONNECTED ->
+            Triple(SuccessGreen, "LAN LIVE", Icons.Default.Wifi)
+        connectionState == ConnectionState.CONNECTING ->
+            Triple(WarningAmber, "CONNECTING", Icons.Default.Sync)
         else -> Triple(ErrorRed, "OFFLINE", Icons.Default.WifiOff)
     }
 
@@ -93,7 +105,6 @@ fun StatusBadge(
     Row(
         modifier = modifier
             .background(color.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
-            .border(1.dp, color.copy(alpha = 0.42f), RoundedCornerShape(999.dp))
             .padding(horizontal = 10.dp, vertical = 5.dp)
             .testTag("connection_status_badge"),
         verticalAlignment = Alignment.CenterVertically,
@@ -140,8 +151,7 @@ fun FsmStateBadge(
         Row(
             modifier = Modifier
                 .background(color.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
-                .border(1.dp, color.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
-                .padding(horizontal = 10.dp, vertical = 5.dp)
+                .padding(horizontal = 11.dp, vertical = 5.dp)
                 .testTag("fsm_state_badge"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -186,8 +196,7 @@ fun fsmStateIcon(fsmState: FsmState): ImageVector = when (fsmState) {
 }
 
 /**
- * Mirrors the physical ESP32 hardware indicators using strictly mutually exclusive LedStatus
- * (Red > Green > Blue) + Active-LOW Piezo Buzzer semantic alarm boolean, with smooth 300ms glow transitions.
+ * Borderless physical ESP32 hardware LED & buzzer mirror (mutually exclusive Red > Green > Blue).
  */
 @Composable
 fun HardwareLedMirrorRow(
@@ -210,21 +219,15 @@ fun HardwareLedMirrorRow(
             label = "alarmColor"
         )
         val alarmBg by animateColorAsState(
-            targetValue = if (alarmActive) ErrorRed.copy(alpha = 0.18f) else OledTileLocked,
+            targetValue = if (alarmActive) ErrorRed.copy(alpha = 0.18f) else OledSoftFill,
             animationSpec = tween(300),
             label = "alarmBg"
-        )
-        val alarmBorder by animateColorAsState(
-            targetValue = if (alarmActive) ErrorRed.copy(alpha = 0.65f) else OledHairline,
-            animationSpec = tween(300),
-            label = "alarmBorder"
         )
 
         Row(
             modifier = Modifier
                 .background(color = alarmBg, shape = RoundedCornerShape(999.dp))
-                .border(width = 1.dp, color = alarmBorder, shape = RoundedCornerShape(999.dp))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -248,14 +251,9 @@ fun HardwareLedMirrorRow(
 @Composable
 private fun LedDotPill(label: String, color: Color, active: Boolean) {
     val bgColor by animateColorAsState(
-        targetValue = if (active) color.copy(alpha = 0.16f) else OledTileLocked,
+        targetValue = if (active) color.copy(alpha = 0.16f) else OledSoftFill,
         animationSpec = tween(300),
         label = "ledBg_$label"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (active) color.copy(alpha = 0.65f) else OledHairline,
-        animationSpec = tween(300),
-        label = "ledBorder_$label"
     )
     val dotColor by animateColorAsState(
         targetValue = if (active) color else TextMuted.copy(alpha = 0.4f),
@@ -271,8 +269,7 @@ private fun LedDotPill(label: String, color: Color, active: Boolean) {
     Row(
         modifier = Modifier
             .background(color = bgColor, shape = RoundedCornerShape(999.dp))
-            .border(width = 1.dp, color = borderColor, shape = RoundedCornerShape(999.dp))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 9.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {

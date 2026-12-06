@@ -6,6 +6,9 @@ import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.auth.CloudAuthUser
+import com.example.auth.authStateFlow
+import com.example.auth.toCloudAuthUser
 import com.example.data.local.ActivityLog
 import com.example.data.local.AquaDatabase
 import com.example.data.local.TelemetrySnapshot
@@ -16,13 +19,21 @@ import com.example.data.models.ProbeStates
 import com.example.data.models.QaScenario
 import com.example.data.models.ScadaCommand
 import com.example.data.models.ScadaSafetyEngine
+import com.example.data.models.SmartAdvisorState
+import com.example.data.models.SmartQuickAction
+import com.example.data.models.SmartTankAdvisor
 import com.example.data.models.SystemMetrics
 import com.example.data.models.TelemetryData
+import com.example.data.models.TransportMode
 import com.example.data.models.WatchdogState
 import com.example.data.preferences.AppConfig
 import com.example.data.preferences.AppPreferencesRepository
+import com.example.network.AquaFirebaseClient
 import com.example.network.AquaWebSocketClient
 import com.example.network.ConnectionState
+import com.example.network.TransportEvent
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -35,10 +46,12 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
@@ -51,9 +64,16 @@ data class DashboardUiState(
     val connectionState: ConnectionState = ConnectionState.DISCONNECTED,
     val systemMetrics: SystemMetrics = SystemMetrics(),
     val appConfig: AppConfig = AppConfig(),
+    val transportMode: TransportMode = TransportMode.FIREBASE_CLOUD,
+    val authUser: CloudAuthUser = CloudAuthUser(),
+    val cloudAuthRequired: Boolean = false,
+    val isAuthLoading: Boolean = false,
+    val isLoopbackRunning: Boolean = false,
     val pendingCommand: String? = null,
     val useFiveProbes: Boolean = false,
     val simulationMode: Boolean = false,
+    val isProMode: Boolean = false,
+    val smartAdvisor: SmartAdvisorState = SmartAdvisorState(),
     val ledStatus: LedStatus = LedStatus(),
     val hasProbeFault: Boolean = false,
     val hasDryRunFault: Boolean = false,
@@ -68,12 +88,18 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     private val db = AquaDatabase.getDatabase(application)
     private val dao = db.aquaDao()
     private val wsClient = AquaWebSocketClient()
+    private val firebaseClient: AquaFirebaseClient? = runCatching {
+        AquaFirebaseClient(application)
+    }.onFailure {
+        Log.e(TAG, "AquaFirebaseClient init failed: ${it.message}")
+    }.getOrNull()
 
     // --- Core State Flows ---
     private val _telemetry = MutableStateFlow(TelemetryData())
     val telemetry: StateFlow<TelemetryData> = _telemetry.asStateFlow()
 
-    val connectionState: StateFlow<ConnectionState> = wsClient.connectionState
+    private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
     private val _watchdogState = MutableStateFlow(WatchdogState(isOffline = true))
     val watchdogState: StateFlow<WatchdogState> = _watchdogState.asStateFlow()
@@ -83,6 +109,14 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _appConfig = MutableStateFlow(AppConfig())
     val appConfig: StateFlow<AppConfig> = _appConfig.asStateFlow()
+
+    private val _authUser = MutableStateFlow(CloudAuthUser())
+    val authUser: StateFlow<CloudAuthUser> = _authUser.asStateFlow()
+
+    private val _isAuthLoading = MutableStateFlow(false)
+    private val _isLoopbackRunning = MutableStateFlow(false)
+    private val _activeMacroStatus = MutableStateFlow<String?>(null)
+    private var activeMacroJob: Job? = null
 
     // Anti-spam debouncing & command reconciliation state
     private val _pendingCommandName = MutableStateFlow<String?>(null)
@@ -100,10 +134,14 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     val dashboardUiState: StateFlow<DashboardUiState> = combine(
         _telemetry,
         _watchdogState,
-        connectionState,
+        _connectionState,
         _systemMetrics,
         _appConfig,
-        _pendingCommandName
+        _pendingCommandName,
+        _authUser,
+        _isAuthLoading,
+        _isLoopbackRunning,
+        _activeMacroStatus
     ) { values ->
         val tel = values[0] as TelemetryData
         val wd = values[1] as WatchdogState
@@ -111,18 +149,41 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         val metrics = values[3] as SystemMetrics
         val cfg = values[4] as AppConfig
         val pending = values[5] as String?
+        val user = values[6] as CloudAuthUser
+        val authLoading = values[7] as Boolean
+        val loopbackRunning = values[8] as Boolean
+        val macroStatus = values[9] as String?
 
         val useFive = cfg.useFiveProbes
-        val manualUnlocked = tel.isManualOverrideConfirmed && !wd.isOffline
+        val isSim = cfg.transportMode == TransportMode.SIMULATOR
+        val authReq = cfg.transportMode == TransportMode.FIREBASE_CLOUD && !user.isSignedIn
+        val manualUnlocked = tel.isManualOverrideConfirmed && !wd.isOffline && !authReq
+        val advisor = SmartTankAdvisor.evaluate(
+            telemetry = tel,
+            watchdog = wd,
+            connectionState = conn,
+            transportMode = cfg.transportMode,
+            cloudAuthRequired = authReq,
+            useFiveProbes = useFive,
+            activeMacroStatus = macroStatus
+        )
+
         DashboardUiState(
             telemetry = tel,
             watchdog = wd,
             connectionState = conn,
             systemMetrics = metrics,
             appConfig = cfg,
+            transportMode = cfg.transportMode,
+            authUser = user,
+            cloudAuthRequired = authReq,
+            isAuthLoading = authLoading,
+            isLoopbackRunning = loopbackRunning,
             pendingCommand = pending,
             useFiveProbes = useFive,
-            simulationMode = cfg.simulationMode,
+            simulationMode = isSim,
+            isProMode = cfg.isProMode,
+            smartAdvisor = advisor,
             ledStatus = tel.ledStatus(useFive),
             hasProbeFault = tel.hasEffectiveProbeFault(useFive),
             hasDryRunFault = tel.hasEffectiveDryRunFault,
@@ -145,6 +206,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     // Monotonic clock trackers (immune to phone NTP / timezone jumps)
     private var lastTelemetryElapsedMs: Long = 0L
     private var lastSnapshotSavedElapsedMs: Long = 0L
+    private var lastServerCloudTelemetry: TelemetryData? = null
 
     // Internal timers & simulator state
     private var simulationJob: Job? = null
@@ -153,7 +215,8 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     private var simTickCounter: Int = 0
     private var simBootTicksRemaining: Int = 0
     private var simBootSeq: Int = 1
-    private var lastConnectedEndpoint: String = ""
+    private var lastConnectedWsEndpoint: String = ""
+    private var lastConnectedCloudKey: String = ""
 
     // Automatic Room DB pruning counters (prune every 50 inserts)
     private val snapshotInsertCounter = AtomicInteger(0)
@@ -162,42 +225,142 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     init {
         startWatchdogTicker()
 
+        // 1. Observe Firebase Authentication state (Selective: only gates FIREBASE_CLOUD mode)
         viewModelScope.launch {
-            prefsRepo.appConfig.collect { config ->
-                val prevConfig = _appConfig.value
-                _appConfig.value = config
+            runCatching {
+                Firebase.auth.authStateFlow().collect { firebaseUser ->
+                    _authUser.value = firebaseUser.toCloudAuthUser()
+                }
+            }.onFailure {
+                Log.w(TAG, "Firebase Auth flow unavailable: ${it.message}")
+            }
+        }
 
-                if (config.simulationMode) {
-                    if (!prevConfig.simulationMode || simulationJob == null) {
-                        simulatedWifiDropped = false
-                        startSimulation()
-                    } else if (prevConfig.useFiveProbes != config.useFiveProbes) {
-                        realignSimulatedProbes(config.useFiveProbes)
-                    }
-                } else {
-                    stopSimulation()
-                    simulatedWifiDropped = false
-                    val endpoint = "${config.serverIp.trim()}:${config.serverPort}"
-                    if (config.serverIp.isNotBlank() && (endpoint != lastConnectedEndpoint || prevConfig.simulationMode)) {
-                        lastConnectedEndpoint = endpoint
-                        lastTelemetryElapsedMs = 0L
-                        wsClient.connect(config.serverIp, config.serverPort)
+        // 2. Mirror active transport connection state
+        viewModelScope.launch {
+            wsClient.connectionState.collect { state ->
+                if (_appConfig.value.transportMode == TransportMode.LOCAL_WEBSOCKET) {
+                    _connectionState.value = state
+                }
+            }
+        }
+        firebaseClient?.let { fb ->
+            viewModelScope.launch {
+                fb.connectionState.collect { state ->
+                    if (_appConfig.value.transportMode == TransportMode.FIREBASE_CLOUD) {
+                        _connectionState.value = state
                     }
                 }
             }
         }
 
+        // 3. Coordinate 3-Mode Transport Routing (Firebase Cloud | Local WebSocket | Simulator)
         viewModelScope.launch {
-            wsClient.messages.collect { msg ->
-                // Offload WebSocket JSON deserialization off the Main UI thread
-                withContext(Dispatchers.Default) {
-                    handleIncomingMessage(msg)
+            combine(prefsRepo.appConfig, _authUser) { config, user -> config to user }
+                .collect { (config, user) ->
+                    val prevConfig = _appConfig.value
+                    _appConfig.value = config
+
+                    when (config.transportMode) {
+                        TransportMode.SIMULATOR -> {
+                            firebaseClient?.disconnect()
+                            wsClient.disconnect()
+                            lastConnectedCloudKey = ""
+                            lastConnectedWsEndpoint = ""
+                            lastServerCloudTelemetry = null
+                            _connectionState.value = ConnectionState.CONNECTED
+
+                            if (prevConfig.transportMode != TransportMode.SIMULATOR || simulationJob == null) {
+                                simulatedWifiDropped = false
+                                startSimulation()
+                            } else if (prevConfig.useFiveProbes != config.useFiveProbes) {
+                                realignSimulatedProbes(config.useFiveProbes)
+                            }
+                        }
+
+                        TransportMode.LOCAL_WEBSOCKET -> {
+                            stopSimulation()
+                            firebaseClient?.disconnect()
+                            simulatedWifiDropped = false
+                            lastConnectedCloudKey = ""
+                            lastServerCloudTelemetry = null
+                            _connectionState.value = wsClient.connectionState.value
+
+                            val endpoint = "${config.serverIp.trim()}:${config.serverPort}"
+                            if (config.serverIp.isNotBlank() &&
+                                (endpoint != lastConnectedWsEndpoint || prevConfig.transportMode != TransportMode.LOCAL_WEBSOCKET)
+                            ) {
+                                lastConnectedWsEndpoint = endpoint
+                                lastTelemetryElapsedMs = 0L
+                                wsClient.connect(config.serverIp, config.serverPort)
+                            }
+                        }
+
+                        TransportMode.FIREBASE_CLOUD -> {
+                            stopSimulation()
+                            wsClient.disconnect()
+                            simulatedWifiDropped = false
+                            lastConnectedWsEndpoint = ""
+
+                            if (!user.isSignedIn) {
+                                firebaseClient?.disconnect()
+                                lastConnectedCloudKey = ""
+                                lastServerCloudTelemetry = null
+                                lastTelemetryElapsedMs = 0L
+                                _connectionState.value = ConnectionState.AUTH_REQUIRED
+                                _watchdogState.value = WatchdogState(isOffline = true, staleSeconds = 0L)
+                            } else {
+                                val cloudKey = "${user.uid}|${config.deviceId.trim()}|${config.esp32AuthUid.trim()}"
+                                if (cloudKey != lastConnectedCloudKey ||
+                                    prevConfig.transportMode != TransportMode.FIREBASE_CLOUD
+                                ) {
+                                    lastConnectedCloudKey = cloudKey
+                                    lastServerCloudTelemetry = null
+                                    lastTelemetryElapsedMs = 0L
+                                    firebaseClient?.connectDevice(config.deviceId, config.esp32AuthUid)
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+
+        // 4. Collect Local WebSocket messages
+        viewModelScope.launch {
+            wsClient.events.collect { event ->
+                if (_appConfig.value.transportMode != TransportMode.LOCAL_WEBSOCKET) return@collect
+                if (event is TransportEvent.RawJsonMessage) {
+                    withContext(Dispatchers.Default) {
+                        handleIncomingMessage(event.json)
+                    }
+                }
+            }
+        }
+
+        // 5. Collect Firebase Cloud Firestore snapshots & command ACKs
+        firebaseClient?.let { fb ->
+            viewModelScope.launch {
+                fb.events.collect { event ->
+                    if (_appConfig.value.transportMode != TransportMode.FIREBASE_CLOUD) return@collect
+                    when (event) {
+                        is TransportEvent.CloudTelemetrySnapshot -> {
+                            handleCloudTelemetrySnapshot(event)
+                        }
+                        is TransportEvent.CloudCommandAck -> {
+                            handleCloudCommandAck(event)
+                        }
+                        is TransportEvent.TransportError -> {
+                            emitToast(event.message)
+                            recordActivityLog("CLOUD ERROR: ${event.message}", "WARNING")
+                        }
+                        is TransportEvent.RawJsonMessage -> Unit
+                    }
                 }
             }
         }
     }
 
-    // --- Monotonic Clock Offline Heartbeat Watchdog (1s ticker, >6s stale threshold) ---
+    // --- Monotonic Clock Offline Heartbeat Watchdog (1s ticker; 12s Cloud / 6s LAN & Sim) ---
     private fun startWatchdogTicker() {
         watchdogJob?.cancel()
         watchdogJob = viewModelScope.launch {
@@ -206,48 +369,140 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                 val nowElapsed = SystemClock.elapsedRealtime()
                 val config = _appConfig.value
 
-                if (config.simulationMode) {
-                    if (simulatedWifiDropped) {
-                        val staleSec = if (lastTelemetryElapsedMs > 0L) {
-                            ((nowElapsed - lastTelemetryElapsedMs) / 1000L).coerceAtLeast(1L)
+                when (config.transportMode) {
+                    TransportMode.SIMULATOR -> {
+                        if (simulatedWifiDropped) {
+                            val staleSec = if (lastTelemetryElapsedMs > 0L) {
+                                ((nowElapsed - lastTelemetryElapsedMs) / 1000L).coerceAtLeast(1L)
+                            } else {
+                                7L
+                            }
+                            _watchdogState.value = WatchdogState(
+                                isOffline = staleSec >= OFFLINE_STALE_WS_SEC,
+                                staleSeconds = staleSec,
+                                lastSeenElapsedMs = lastTelemetryElapsedMs,
+                                simulatedOffline = true
+                            )
                         } else {
-                            7L
+                            _watchdogState.value = WatchdogState(
+                                isOffline = false,
+                                staleSeconds = 0L,
+                                lastSeenElapsedMs = nowElapsed,
+                                simulatedOffline = false
+                            )
                         }
+                    }
+
+                    TransportMode.LOCAL_WEBSOCKET -> {
+                        val conn = wsClient.connectionState.value
+                        val staleSec = if (lastTelemetryElapsedMs > 0L) {
+                            ((nowElapsed - lastTelemetryElapsedMs) / 1000L).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
+                        val isStale = lastTelemetryElapsedMs > 0L && (nowElapsed - lastTelemetryElapsedMs) > OFFLINE_STALE_WS_MS
+                        val isOffline = conn != ConnectionState.CONNECTED || isStale || lastTelemetryElapsedMs == 0L
                         _watchdogState.value = WatchdogState(
-                            isOffline = staleSec >= OFFLINE_STALE_SEC,
+                            isOffline = isOffline,
                             staleSeconds = staleSec,
                             lastSeenElapsedMs = lastTelemetryElapsedMs,
-                            simulatedOffline = true
-                        )
-                    } else {
-                        _watchdogState.value = WatchdogState(
-                            isOffline = false,
-                            staleSeconds = 0L,
-                            lastSeenElapsedMs = nowElapsed,
                             simulatedOffline = false
                         )
                     }
-                } else {
-                    val conn = wsClient.connectionState.value
-                    val staleSec = if (lastTelemetryElapsedMs > 0L) {
-                        ((nowElapsed - lastTelemetryElapsedMs) / 1000L).coerceAtLeast(0L)
-                    } else {
-                        0L
+
+                    TransportMode.FIREBASE_CLOUD -> {
+                        val signedIn = _authUser.value.isSignedIn
+                        val conn = _connectionState.value
+                        val staleSec = if (lastTelemetryElapsedMs > 0L) {
+                            ((nowElapsed - lastTelemetryElapsedMs) / 1000L).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
+                        val isStale = lastTelemetryElapsedMs > 0L &&
+                            (nowElapsed - lastTelemetryElapsedMs) > OFFLINE_STALE_FIRESTORE_MS
+                        val isOffline = !signedIn ||
+                            conn != ConnectionState.CONNECTED ||
+                            isStale ||
+                            lastTelemetryElapsedMs == 0L
+                        _watchdogState.value = WatchdogState(
+                            isOffline = isOffline,
+                            staleSeconds = staleSec,
+                            lastSeenElapsedMs = lastTelemetryElapsedMs,
+                            simulatedOffline = false
+                        )
                     }
-                    val isStale = lastTelemetryElapsedMs > 0L && (nowElapsed - lastTelemetryElapsedMs) > OFFLINE_STALE_MS
-                    val isOffline = conn != ConnectionState.CONNECTED || isStale || lastTelemetryElapsedMs == 0L
-                    _watchdogState.value = WatchdogState(
-                        isOffline = isOffline,
-                        staleSeconds = staleSec,
-                        lastSeenElapsedMs = lastTelemetryElapsedMs,
-                        simulatedOffline = false
-                    )
                 }
             }
         }
     }
 
-    // --- Incoming ESP32 Core 0 JSON Parser (/telemetry, /command_ack, /metrics) ---
+    // --- Cache-Safe Cloud Firestore Telemetry & ACK Handlers ---
+    private fun handleCloudTelemetrySnapshot(event: TransportEvent.CloudTelemetrySnapshot) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val incoming = event.telemetry
+        val useFive = _appConfig.value.useFiveProbes
+        val previous = _telemetry.value
+
+        val acceptedForWatchdog = ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
+            isFromCache = event.isFromCache,
+            previousServerTelemetry = lastServerCloudTelemetry,
+            incoming = incoming
+        )
+
+        if (!acceptedForWatchdog) {
+            // Cache snapshots may hydrate visual display on cold start, but NEVER clear Offline Watchdog
+            if (event.isFromCache && previous.timestamp == 0L) {
+                _telemetry.value = incoming
+            }
+            return
+        }
+
+        lastServerCloudTelemetry = incoming
+        lastTelemetryElapsedMs = nowElapsed
+        _watchdogState.value = WatchdogState(
+            isOffline = false,
+            staleSeconds = 0L,
+            lastSeenElapsedMs = nowElapsed,
+            simulatedOffline = false
+        )
+
+        _systemMetrics.value = SystemMetrics(
+            latencyMs = event.latencyMs,
+            serverUptime = if (incoming.heartbeatSeq > 0L) "CLOUD #${incoming.heartbeatSeq}" else "CLOUD LIVE",
+            connectedClients = 1,
+            uptimeMs = incoming.uptimeMs
+        )
+
+        _telemetry.value = incoming
+        reconcilePendingCommandWithTelemetry(incoming, nowElapsed)
+        recordStateTransitionLogs(previous, incoming, useFive)
+        persistSnapshotThrottled(incoming, nowElapsed)
+    }
+
+    private fun handleCloudCommandAck(ack: TransportEvent.CloudCommandAck) {
+        val shouldProcess = ScadaSafetyEngine.shouldProcessCommandAck(
+            pendingRequestId = pendingRequestId,
+            pendingCommand = _pendingCommandName.value,
+            ackRequestId = ack.requestId,
+            ackCommand = ack.command
+        )
+        if (!shouldProcess) {
+            Log.d(TAG, "Ignoring stale/mismatched cloud command_ack [${ack.requestId}] (awaiting $pendingRequestId)")
+            return
+        }
+
+        clearPendingCommand()
+        if (ack.accepted) {
+            emitToast("${ack.command} confirmed (Cloud)")
+            recordActivityLog("CLOUD ACK [${ack.command}]: ${ack.reason.ifBlank { "OK" }}", "COMMAND")
+        } else {
+            val reasonText = ack.reason.ifBlank { "Rejected by ESP32 Core 1" }
+            emitToast("REJECTED [${ack.command}]: $reasonText")
+            recordActivityLog("CLOUD REJECTED [${ack.command}]: $reasonText", "WARNING")
+        }
+    }
+
+    // --- Incoming ESP32 Core 0 WebSocket JSON Parser (/telemetry, /command_ack, /metrics) ---
     private fun handleIncomingMessage(json: String) {
         try {
             val obj = JSONObject(json)
@@ -326,10 +581,11 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         val fullStabilitySec = obj.optInt("fullStabilitySec", 0).coerceIn(0, 3)
         val dryRunSec = obj.optInt("dryRunSec", 0).coerceAtLeast(0)
         val oledLines = parseOledLines(obj.optJSONArray("oledLines"), fsmState, resolvedLevel, flowLpm, inValve, pump, outValve)
-        // Store ESP32 payload timestamp as metadata only — NEVER compare against phone wall clock
         val payloadTimestamp = obj.optLong("timestamp", nowWall)
         val bootSessionId = obj.optString("bootSessionId", "")
         val deviceIp = obj.optString("deviceIp", "")
+        val heartbeatSeq = obj.optLong("heartbeatSeq", 0L)
+        val uptimeMs = obj.optLong("uptimeMs", 0L)
 
         val next = TelemetryData(
             levelPercent = resolvedLevel,
@@ -349,7 +605,9 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             oledLines = oledLines,
             timestamp = payloadTimestamp,
             bootSessionId = bootSessionId,
-            deviceIp = deviceIp
+            deviceIp = deviceIp,
+            heartbeatSeq = heartbeatSeq,
+            uptimeMs = uptimeMs
         )
 
         _telemetry.value = next
@@ -380,7 +638,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         val reason = obj.optString("reason", "OK")
 
         val activeReqId = pendingRequestId
-        // Ignore stale ACKs that do not match the currently awaited requestId
         if (activeReqId != null && reqId.isNotEmpty() && reqId != activeReqId) {
             Log.d(TAG, "Ignoring stale command_ack [$reqId] (awaiting $activeReqId)")
             return
@@ -401,7 +658,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun reconcilePendingCommandWithTelemetry(data: TelemetryData, nowElapsed: Long) {
         val pending = _pendingCommandName.value ?: return
-        // Ignore telemetry packets captured before the command could plausibly execute (<100ms)
         if (nowElapsed - pendingCommandSentElapsedMs < MIN_RECONCILE_TELEMETRY_MS) {
             return
         }
@@ -429,19 +685,33 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             recordActivityLog("FSM -> ${next.fsmState.wireName} (${next.levelPercent}%)", "FSM")
         }
         if (next.hasEffectiveDryRunFault && !previous.hasEffectiveDryRunFault) {
-            recordActivityLog(
-                "DRY-RUN FAULT: Pump ran ${next.dryRunSec}s with ${"%.1f".format(next.flowLPM)} L/min — Pump locked out",
-                "FAULT"
-            )
+            val msg = "DRY-RUN FAULT: Pump ran ${next.dryRunSec}s with ${"%.1f".format(next.flowLPM)} L/min — Pump locked out"
+            recordActivityLog(msg, "FAULT")
+            mirrorCriticalEventToCloud("STATE_DRY_RUN_FAULT", msg, next)
         }
         if (next.hasEffectiveProbeFault(useFive) && !previous.hasEffectiveProbeFault(useFive)) {
-            recordActivityLog(
-                "PROBE_WIRING_FAULT: ${next.probes.conflictingSummary(useFive)}",
-                "FAULT"
-            )
+            val msg = "PROBE_WIRING_FAULT: ${next.probes.conflictingSummary(useFive)}"
+            recordActivityLog(msg, "FAULT")
+            mirrorCriticalEventToCloud("PROBE_WIRING_FAULT", msg, next)
         }
         if (next.fsmState == FsmState.STATE_CRITICAL_LOW && previous.fsmState != FsmState.STATE_CRITICAL_LOW) {
-            recordActivityLog("CRITICAL LOW (<20%): OUT valve locked closed, Red LED + Buzzer active", "WARNING")
+            val msg = "CRITICAL LOW (<20%): OUT valve locked closed, Red LED + Buzzer active"
+            recordActivityLog(msg, "WARNING")
+            mirrorCriticalEventToCloud("STATE_CRITICAL_LOW", msg, next)
+        }
+    }
+
+    private fun mirrorCriticalEventToCloud(eventType: String, message: String, telemetry: TelemetryData) {
+        val cfg = _appConfig.value
+        if (cfg.transportMode != TransportMode.FIREBASE_CLOUD || !_authUser.value.isSignedIn) return
+        val fb = firebaseClient ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            fb.recordCriticalSafetyEvent(
+                deviceId = cfg.deviceId,
+                eventType = eventType,
+                message = message,
+                telemetry = telemetry
+            )
         }
     }
 
@@ -501,9 +771,17 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
     // --- SCADA Command Dispatcher with Bidirectional Safety Interlocks & Anti-Spam Lock ---
     fun dispatchCommand(command: String) {
-        // Allow STOP ALL to preempt any non-STOP pending lock
+        if (command == ScadaCommand.STOP_ALL) {
+            cancelActiveMacro()
+        }
         val currentlyPending = _pendingCommandName.value
         if (currentlyPending != null && command != ScadaCommand.STOP_ALL) {
+            return
+        }
+
+        val cfg = _appConfig.value
+        if (cfg.transportMode == TransportMode.FIREBASE_CLOUD && !_authUser.value.isSignedIn) {
+            emitToast("Sign in with Google to send Firebase Cloud commands.")
             return
         }
 
@@ -521,39 +799,315 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         pendingCommandSentElapsedMs = SystemClock.elapsedRealtime()
         recordActivityLog("TX Command: $command", "COMMAND")
 
-        if (_appConfig.value.simulationMode) {
-            commandTimeoutJob?.cancel()
-            commandTimeoutJob = viewModelScope.launch {
-                delay(280L)
-                val accepted = applySimulatedCommand(command)
-                clearPendingCommand()
-                if (accepted) {
-                    emitToast("$command confirmed (SIM)")
+        when (cfg.transportMode) {
+            TransportMode.SIMULATOR -> {
+                commandTimeoutJob?.cancel()
+                commandTimeoutJob = viewModelScope.launch {
+                    delay(280L)
+                    val accepted = applySimulatedCommand(command)
+                    clearPendingCommand()
+                    if (accepted) {
+                        emitToast("$command confirmed (SIM)")
+                    }
                 }
             }
-        } else {
-            val reqId = wsClient.sendCommand(command)
-            if (reqId == null) {
-                clearPendingCommand()
-                emitToast("Command failed — WebSocket disconnected.")
-                return
-            }
-            pendingRequestId = reqId
 
-            // 2.5s State Reconciliation Timeout
-            commandTimeoutJob?.cancel()
-            commandTimeoutJob = viewModelScope.launch {
-                delay(COMMAND_TIMEOUT_MS)
-                if (_pendingCommandName.value == command && pendingRequestId == reqId) {
+            TransportMode.LOCAL_WEBSOCKET -> {
+                val reqId = wsClient.sendCommand(command)
+                if (reqId == null) {
                     clearPendingCommand()
-                    emitToast("$command failed — no ESP32 confirmation within 2.5s.")
-                    recordActivityLog("TIMEOUT [$command]: Reconciled to last ESP32 state", "WARNING")
+                    emitToast("Command failed — WebSocket disconnected.")
+                    return
+                }
+                pendingRequestId = reqId
+
+                commandTimeoutJob?.cancel()
+                commandTimeoutJob = viewModelScope.launch {
+                    delay(WS_COMMAND_TIMEOUT_MS)
+                    if (_pendingCommandName.value == command && pendingRequestId == reqId) {
+                        clearPendingCommand()
+                        emitToast("$command failed — no ESP32 confirmation within 2.5s.")
+                        recordActivityLog("TIMEOUT [$command]: Reconciled to last ESP32 state", "WARNING")
+                    }
+                }
+            }
+
+            TransportMode.FIREBASE_CLOUD -> {
+                val fb = firebaseClient
+                if (fb == null) {
+                    clearPendingCommand()
+                    emitToast("Firebase client unavailable.")
+                    return
+                }
+
+                if (command == ScadaCommand.STOP_ALL || command == ScadaCommand.RESET) {
+                    mirrorCriticalEventToCloud(
+                        eventType = command,
+                        message = "Operator dispatched $command via Firebase Cloud",
+                        telemetry = current
+                    )
+                }
+
+                commandTimeoutJob?.cancel()
+                commandTimeoutJob = viewModelScope.launch {
+                    val reqId = fb.sendCommand(command, current.bootSessionId)
+                    if (reqId == null) {
+                        clearPendingCommand()
+                        emitToast("Cloud command failed — check internet or device authorization.")
+                        recordActivityLog("CLOUD TX FAILED [$command]", "WARNING")
+                        return@launch
+                    }
+                    pendingRequestId = reqId
+
+                    delay(CLOUD_COMMAND_TIMEOUT_MS)
+                    if (_pendingCommandName.value == command && pendingRequestId == reqId) {
+                        clearPendingCommand()
+                        emitToast("$command failed — no ESP32 confirmation within 4s (check ESP32 internet link).")
+                        recordActivityLog("CLOUD TIMEOUT [$command]: Reconciled to last ESP32 state", "WARNING")
+                    }
                 }
             }
         }
     }
 
-    // --- Settings & Preferences ---
+    // --- Simple / Pro Mode & Smart Advisor Guided Actions ---
+    fun toggleProMode(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.updateProMode(enabled)
+        }
+    }
+
+    fun executeSmartAction(action: SmartQuickAction) {
+        when (action) {
+            SmartQuickAction.SAFE_TOP_UP -> startSafeTopUpMacro()
+            SmartQuickAction.RESUME_AUTO -> {
+                cancelActiveMacro()
+                dispatchCommand(ScadaCommand.AUTO)
+            }
+            SmartQuickAction.RESET_FAULT -> {
+                cancelActiveMacro()
+                dispatchCommand(ScadaCommand.RESET)
+            }
+            SmartQuickAction.RECONNECT -> reconnectNow()
+            SmartQuickAction.TRY_DEMO -> selectTransportMode(TransportMode.SIMULATOR)
+            SmartQuickAction.SWITCH_LOCAL_LAN -> selectTransportMode(TransportMode.LOCAL_WEBSOCKET)
+            SmartQuickAction.GOOGLE_SIGN_IN -> Unit // Handled by Activity CredentialManager flow
+        }
+    }
+
+    /**
+     * Dead-Head-safe 1-tap guided macro for non-technical users:
+     * Executes OVERRIDE ON -> IN OPEN -> PUMP ON sequentially through ScadaSafetyEngine,
+     * awaiting ESP32 confirmation at every step and aborting instantly on STOP ALL or fault.
+     */
+    fun startSafeTopUpMacro() {
+        if (activeMacroJob?.isActive == true) return
+        val current = _telemetry.value
+        val useFive = _appConfig.value.useFiveProbes
+        if (_watchdogState.value.isOffline) {
+            emitToast("Tank controller is offline — reconnect first.")
+            return
+        }
+        if (current.hasEffectiveDryRunFault || current.hasEffectiveProbeFault(useFive)) {
+            emitToast("Clear active safety alert before starting a top-up.")
+            return
+        }
+        if (current.levelPercent >= 100) {
+            emitToast("Tank is already 100% full.")
+            return
+        }
+
+        activeMacroJob = viewModelScope.launch {
+            try {
+                // Step 1: Enter Manual Override if needed
+                if (!_telemetry.value.isManualOverrideConfirmed) {
+                    _activeMacroStatus.value = "Step 1/3 · Enabling manual fill..."
+                    dispatchCommand(ScadaCommand.OVERRIDE_ON)
+                    val ok = awaitMacroStep { it.isManualOverrideConfirmed }
+                    if (!ok) {
+                        emitToast("Safe Top-Up paused — controller didn't confirm Manual mode.")
+                        return@launch
+                    }
+                }
+
+                // Step 2: Open Inlet Valve BEFORE Pump (strict Dead-Head Guard compliance)
+                if (!_telemetry.value.inValve) {
+                    _activeMacroStatus.value = "Step 2/3 · Opening water inlet..."
+                    dispatchCommand(ScadaCommand.IN_OPEN)
+                    val ok = awaitMacroStep { it.inValve }
+                    if (!ok) {
+                        emitToast("Safe Top-Up paused — inlet valve did not confirm open.")
+                        return@launch
+                    }
+                }
+
+                // Step 3: Start Pump safely now that inlet is confirmed open
+                if (!_telemetry.value.pump) {
+                    _activeMacroStatus.value = "Step 3/3 · Starting pump safely..."
+                    dispatchCommand(ScadaCommand.PUMP_ON)
+                    val ok = awaitMacroStep { it.pump }
+                    if (ok) {
+                        emitToast("Safe Top-Up started — water flowing smoothly.")
+                    } else {
+                        emitToast("Safe Top-Up paused — pump did not confirm start.")
+                    }
+                }
+            } finally {
+                _activeMacroStatus.value = null
+            }
+        }
+    }
+
+    private suspend fun awaitMacroStep(predicate: (TelemetryData) -> Boolean): Boolean {
+        if (predicate(_telemetry.value)) return true
+        val timeoutMs = if (_appConfig.value.transportMode == TransportMode.FIREBASE_CLOUD) {
+            CLOUD_COMMAND_TIMEOUT_MS + 500L
+        } else {
+            WS_COMMAND_TIMEOUT_MS + 500L
+        }
+        val matched = withTimeoutOrNull(timeoutMs) {
+            _telemetry.first { tel ->
+                val useFive = _appConfig.value.useFiveProbes
+                if (_watchdogState.value.isOffline ||
+                    tel.hasEffectiveDryRunFault ||
+                    tel.hasEffectiveProbeFault(useFive)
+                ) {
+                    return@first true
+                }
+                predicate(tel)
+            }
+        }
+        return matched != null &&
+            !_watchdogState.value.isOffline &&
+            predicate(matched)
+    }
+
+    fun cancelActiveMacro() {
+        activeMacroJob?.cancel()
+        activeMacroJob = null
+        _activeMacroStatus.value = null
+    }
+
+    // --- Transport, Auth & Settings Controls ---
+    fun selectTransportMode(mode: TransportMode) {
+        viewModelScope.launch {
+            cancelActiveMacro()
+            clearPendingCommand()
+            prefsRepo.updateTransportMode(mode)
+            val label = when (mode) {
+                TransportMode.FIREBASE_CLOUD -> "Firebase Cloud (Internet)"
+                TransportMode.LOCAL_WEBSOCKET -> "Local WebSocket LAN"
+                TransportMode.SIMULATOR -> "v13.0 FSM Simulator"
+            }
+            recordActivityLog("Transport switched -> $label", "INFO")
+            emitToast("Transport: $label")
+        }
+    }
+
+    fun updateDeviceId(deviceId: String) {
+        val clean = deviceId.trim()
+        if (!AquaFirebaseClient.DEVICE_ID_REGEX.matches(clean)) {
+            emitToast("Device ID must use letters, digits, '_' or '-' (1–128 chars)")
+            return
+        }
+        viewModelScope.launch {
+            prefsRepo.updateDeviceId(clean)
+            emitToast("Device ID saved: $clean")
+            recordActivityLog("Firebase Device ID updated -> devices/$clean", "INFO")
+        }
+    }
+
+    fun updateEsp32AuthUid(esp32Uid: String) {
+        val clean = esp32Uid.trim()
+        if (clean.length > 128) {
+            emitToast("ESP32 Auth UID is too long (max 128 chars)")
+            return
+        }
+        viewModelScope.launch {
+            prefsRepo.updateEsp32AuthUid(clean)
+            if (_authUser.value.isSignedIn && firebaseClient != null) {
+                val res = firebaseClient.updateAuthorizedEsp32Uid(_appConfig.value.deviceId, clean)
+                if (res.isSuccess) {
+                    emitToast(
+                        if (clean.isNotEmpty()) "ESP32 UID authorized on devices/${_appConfig.value.deviceId}"
+                        else "ESP32 UID cleared from device allowlist"
+                    )
+                    recordActivityLog("Updated ESP32 authorized UID on devices/${_appConfig.value.deviceId}", "INFO")
+                } else {
+                    emitToast("Saved locally — cloud update failed: ${res.exceptionOrNull()?.message ?: "error"}")
+                }
+            } else {
+                emitToast("ESP32 UID saved (will sync on Google Sign-In)")
+            }
+        }
+    }
+
+    fun runCloudLoopbackTest() {
+        val fb = firebaseClient
+        if (fb == null) {
+            emitToast("Firebase client unavailable.")
+            return
+        }
+        if (!_authUser.value.isSignedIn) {
+            emitToast("Sign in with Google first to run Cloud Loopback Test.")
+            return
+        }
+        if (_isLoopbackRunning.value) return
+
+        viewModelScope.launch {
+            _isLoopbackRunning.value = true
+            try {
+                if (_appConfig.value.transportMode != TransportMode.FIREBASE_CLOUD) {
+                    prefsRepo.updateTransportMode(TransportMode.FIREBASE_CLOUD)
+                }
+                val deviceId = _appConfig.value.deviceId
+                val currentSeq = _telemetry.value.heartbeatSeq
+                val res = fb.writeLoopbackTestTelemetry(
+                    deviceId = deviceId,
+                    currentSeq = currentSeq,
+                    useFiveProbes = _appConfig.value.useFiveProbes
+                )
+                if (res.isSuccess) {
+                    val seq = res.getOrDefault(currentSeq + 1L)
+                    emitToast("Cloud Loopback OK (#$seq) -> devices/$deviceId/live/telemetry")
+                    recordActivityLog("Cloud Loopback Test telemetry #$seq written to devices/$deviceId", "INFO")
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "Permission or network error"
+                    emitToast("Cloud Loopback failed: $err")
+                    recordActivityLog("Cloud Loopback Test failed: $err", "WARNING")
+                }
+            } finally {
+                _isLoopbackRunning.value = false
+            }
+        }
+    }
+
+    fun setAuthLoading(loading: Boolean) {
+        _isAuthLoading.value = loading
+    }
+
+    fun onAuthToast(message: String) {
+        emitToast(message)
+        recordActivityLog("AUTH: $message", "INFO")
+    }
+
+    /**
+     * Synchronously detaches active Firestore listeners BEFORE signOut() so in-flight
+     * snapshot callbacks never fire PERMISSION_DENIED during credential teardown.
+     */
+    fun prepareForSignOut() {
+        cancelActiveMacro()
+        clearPendingCommand()
+        firebaseClient?.disconnect()
+        lastConnectedCloudKey = ""
+        lastServerCloudTelemetry = null
+        lastTelemetryElapsedMs = 0L
+        if (_appConfig.value.transportMode == TransportMode.FIREBASE_CLOUD) {
+            _connectionState.value = ConnectionState.AUTH_REQUIRED
+            _watchdogState.value = WatchdogState(isOffline = true, staleSeconds = 0L)
+        }
+    }
+
     fun updateServerEndpoint(ip: String, portText: String) {
         val cleanIp = ip.trim()
         if (cleanIp.isEmpty()) {
@@ -574,13 +1128,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleSimulationMode(enabled: Boolean) {
-        viewModelScope.launch {
-            prefsRepo.updateSimulationMode(enabled)
-            recordActivityLog(
-                if (enabled) "Switched to v13.0 FSM Simulator" else "Switched to Live ESP32 WebSocket",
-                "INFO"
-            )
-        }
+        selectTransportMode(if (enabled) TransportMode.SIMULATOR else TransportMode.FIREBASE_CLOUD)
     }
 
     fun toggleUseFiveProbes(enabled: Boolean) {
@@ -603,27 +1151,39 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun reconnectNow() {
         val cfg = _appConfig.value
-        if (cfg.simulationMode) {
-            restoreSimulatedWifi()
-        } else if (cfg.serverIp.isNotBlank()) {
-            lastTelemetryElapsedMs = 0L
-            wsClient.connect(cfg.serverIp, cfg.serverPort)
-            val url = AquaWebSocketClient.buildWebSocketUrl(cfg.serverIp, cfg.serverPort)
-            emitToast("Reconnecting to $url...")
+        when (cfg.transportMode) {
+            TransportMode.SIMULATOR -> restoreSimulatedWifi()
+
+            TransportMode.LOCAL_WEBSOCKET -> {
+                if (cfg.serverIp.isNotBlank()) {
+                    lastTelemetryElapsedMs = 0L
+                    wsClient.connect(cfg.serverIp, cfg.serverPort)
+                    val url = AquaWebSocketClient.buildWebSocketUrl(cfg.serverIp, cfg.serverPort)
+                    emitToast("Reconnecting to $url...")
+                }
+            }
+
+            TransportMode.FIREBASE_CLOUD -> {
+                if (!_authUser.value.isSignedIn) {
+                    emitToast("Sign in with Google to connect Firebase Cloud.")
+                } else {
+                    lastTelemetryElapsedMs = 0L
+                    lastServerCloudTelemetry = null
+                    firebaseClient?.connectDevice(cfg.deviceId, cfg.esp32AuthUid)
+                    emitToast("Reconnecting to devices/${cfg.deviceId}...")
+                }
+            }
         }
     }
 
     // --- v13.0 8-State FSM Hardware Simulator & 10-Case QA Test Deck ---
     fun setSimulatedSteppedLevel(levelPercent: Int) {
-        if (!_appConfig.value.simulationMode) return
+        if (_appConfig.value.transportMode != TransportMode.SIMULATOR) return
         val useFive = _appConfig.value.useFiveProbes
         val probes = ProbeStates.forLevel(levelPercent, useFive)
         val current = _telemetry.value
         val nowWall = System.currentTimeMillis()
 
-        // Hardware-faithful two-step Probe Fault recovery:
-        // Restoring valid probe geometry fixes the loose wire while keeping the fault banner & alarm latched
-        // until the operator explicitly taps RESET!
         val updated = when {
             current.probeFault -> current.copy(
                 levelPercent = levelPercent,
@@ -663,8 +1223,8 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun triggerQaScenario(scenario: QaScenario) {
-        if (!_appConfig.value.simulationMode) {
-            emitToast("Enable Simulation Mode to run QA scenarios")
+        if (_appConfig.value.transportMode != TransportMode.SIMULATOR) {
+            emitToast("Switch to Simulator mode to run QA scenarios")
             return
         }
         val useFive = _appConfig.value.useFiveProbes
@@ -745,7 +1305,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     flowLPM = 4.2f,
                     fsmState = FsmState.STATE_CRITICAL_LOW,
                     inValve = true,
-                    outValve = false, // Locked closed below 20%
+                    outValve = false,
                     pump = true,
                     alarm = true,
                     probeFault = false,
@@ -798,7 +1358,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             QaScenario.PROBE_WIRING_FAULT -> {
-                // Impossible state: P1 wet (20%), P2 DRY (40%), P3 WET (75%), P4 dry
                 val faultProbes = ProbeStates(
                     p0 = if (useFive) true else null,
                     p1 = true,
@@ -899,9 +1458,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         emitToast("Simulated ESP32 Wi-Fi restored")
     }
 
-    /**
-     * Returns true if the simulated command was accepted, false if rejected by Core 1 safety rules.
-     */
     private fun applySimulatedCommand(command: String): Boolean {
         val current = _telemetry.value
         val useFive = _appConfig.value.useFiveProbes
@@ -912,7 +1468,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
             ScadaCommand.OVERRIDE_ON -> current.copy(
                 fsmState = FsmState.STATE_MANUAL_OVERRIDE,
-                alarm = false, // Per v13.0 spec: switching to OVERRIDE ON silences the buzzer
+                alarm = false,
                 oledLines = ScadaSafetyEngine.formatOledLines(
                     FsmState.STATE_MANUAL_OVERRIDE,
                     current.levelPercent,
@@ -931,7 +1487,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             )
 
             ScadaCommand.RESET -> {
-                // Mirror real ESP32 Core 1 hardware safety: reject RESET while probes remain impossible
                 if (current.probes.hasImpossibleWiringFault(useFive)) {
                     val locked = current.copy(
                         inValve = false,
@@ -953,7 +1508,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     return false
                 }
 
-                // Probes are physically valid -> clear latched dryRunFault / probeFault / alarm and return to AUTO
                 ScadaSafetyEngine.evaluateAutoFsm(
                     current.copy(
                         dryRunFault = false,
@@ -1116,7 +1670,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun advanceSimulatorTick(cur: TelemetryData, useFive: Boolean, nowWall: Long): TelemetryData {
-        // Handle 2-second STATE_BOOT initialization before transitioning to STATE_IDLE
         if (cur.fsmState == FsmState.STATE_BOOT) {
             if (simBootTicksRemaining > 1) {
                 simBootTicksRemaining--
@@ -1130,12 +1683,10 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
-        // Do not auto-mutate active fault latches
         if (cur.hasEffectiveDryRunFault || cur.hasEffectiveProbeFault(useFive)) {
             return cur.copy(timestamp = nowWall)
         }
 
-        // Dry-run watchdog inside simulator: increment dryRunSec whenever pump is running with flow <0.1 L/min
         if (cur.pump && cur.flowLPM < 0.1f) {
             val nextDrySec = cur.dryRunSec + 1
             return if (nextDrySec >= 60) {
@@ -1178,7 +1729,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
-        // Handle 3-second full stability timer at 100%
         if (cur.levelPercent >= 100 && (cur.fsmState == FsmState.STATE_FILLING || cur.fsmState == FsmState.STATE_THROTTLING)) {
             val nextStab = (cur.fullStabilitySec + 1).coerceAtMost(3)
             return if (nextStab >= 3) {
@@ -1206,7 +1756,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        // Critical Low active refill: pump @ 4.2 L/m, unlock OUT valve and enter STATE_FILLING once >= 20%
         if (cur.fsmState == FsmState.STATE_CRITICAL_LOW && cur.pump && cur.inValve) {
             val flow = 4.2f
             if (simTickCounter % 5 == 0) {
@@ -1219,7 +1768,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                         levelPercent = nextLevel,
                         probes = nextProbes,
                         fsmState = FsmState.STATE_FILLING,
-                        outValve = true, // Unlock OUT valve at >= 20%
+                        outValve = true,
                         alarm = false,
                         flowLPM = 4.6f,
                         totalLiters = newTotal,
@@ -1247,7 +1796,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
 
-        // Active Filling / Throttling progression every 6 ticks
         if ((cur.fsmState == FsmState.STATE_FILLING || cur.fsmState == FsmState.STATE_THROTTLING) && simTickCounter % 6 == 0) {
             val steps = ProbeStates.steppedLevels(useFive)
             val currentIdx = steps.indexOfLast { it <= cur.levelPercent }.coerceAtLeast(0)
@@ -1305,7 +1853,9 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         super.onCleared()
+        cancelActiveMacro()
         wsClient.destroy()
+        firebaseClient?.destroy()
         stopSimulation()
         watchdogJob?.cancel()
         commandTimeoutJob?.cancel()
@@ -1314,9 +1864,11 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     private companion object {
         const val TAG = "AquaIntelVM"
         const val PULSES_PER_LITER = 450f // YF-S201 calibration
-        const val OFFLINE_STALE_SEC = 6L
-        const val OFFLINE_STALE_MS = 6_000L
-        const val COMMAND_TIMEOUT_MS = 2_500L
+        const val OFFLINE_STALE_WS_SEC = 6L
+        const val OFFLINE_STALE_WS_MS = 6_000L
+        const val OFFLINE_STALE_FIRESTORE_MS = 12_000L
+        const val WS_COMMAND_TIMEOUT_MS = 2_500L
+        const val CLOUD_COMMAND_TIMEOUT_MS = 4_000L
         const val MIN_RECONCILE_TELEMETRY_MS = 100L
         const val DB_PRUNE_INTERVAL = 50
         const val MAX_SNAPSHOT_ROWS = 1000

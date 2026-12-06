@@ -17,21 +17,21 @@ private val AquaOledColorScheme = darkColorScheme(
     onTertiary = OledCanvas,
     background = OledCanvas,
     onBackground = TextPrimary,
-    surface = OledSurfaceL1,
+    surface = OledCanvas,
     onSurface = TextPrimary,
-    surfaceVariant = OledTileActive,
+    surfaceVariant = OledPillFill,
     onSurfaceVariant = TextSecondary,
-    outline = OledHairline,
-    outlineVariant = OledHairlineStrong,
+    outline = Color.Transparent,
+    outlineVariant = Color.Transparent,
     error = ErrorRed,
     onError = Color.White
 )
 
 private val AquaShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(24.dp)
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(999.dp)
 )
 
 @Composable

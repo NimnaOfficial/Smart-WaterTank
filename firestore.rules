@@ -1,0 +1,324 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 0. Global Default-Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidServerTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidFsmState(state) {
+      return state is string && state in [
+        'STATE_BOOT',
+        'STATE_IDLE',
+        'STATE_FILLING',
+        'STATE_THROTTLING',
+        'STATE_FULL',
+        'STATE_CRITICAL_LOW',
+        'STATE_DRY_RUN_FAULT',
+        'STATE_MANUAL_OVERRIDE'
+      ];
+    }
+
+    function isValidScadaCommand(cmd) {
+      return cmd is string && cmd in [
+        'IN OPEN',
+        'IN CLOSE',
+        'OUT OPEN',
+        'OUT CLOSE',
+        'PUMP ON',
+        'PUMP OFF',
+        'ALARM ON',
+        'ALARM OFF',
+        'OVERRIDE ON',
+        'AUTO',
+        'RESET',
+        'STOP ALL'
+      ];
+    }
+
+    function isValidCriticalEventType(eventType) {
+      return eventType is string && eventType in [
+        'STATE_DRY_RUN_FAULT',
+        'PROBE_WIRING_FAULT',
+        'STATE_CRITICAL_LOW',
+        'STOP ALL',
+        'RESET'
+      ];
+    }
+
+    function isAuthorizedForDevice(deviceId) {
+      return exists(/databases/$(database)/documents/devices/$(deviceId)) && (
+        get(/databases/$(database)/documents/devices/$(deviceId)).data.ownerUid == request.auth.uid ||
+        request.auth.uid in get(/databases/$(database)/documents/devices/$(deviceId)).data.authorizedUids
+      );
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+
+    function isValidDeviceRegistry(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             data.authorizedUids is list && data.authorizedUids.size() >= 1 && data.authorizedUids.size() <= 10 &&
+             data.authorizedUids[0] is string &&
+             data.ownerUid in data.authorizedUids &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 64 &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidProbesMap(probes) {
+      return probes is map &&
+             probes.keys().hasAll(['p1', 'p2', 'p3', 'p4']) &&
+             probes.keys().hasOnly(['p0', 'p1', 'p2', 'p3', 'p4']) &&
+             (!('p0' in probes) || probes.p0 == null || probes.p0 is bool) &&
+             probes.p1 is bool &&
+             probes.p2 is bool &&
+             probes.p3 is bool &&
+             probes.p4 is bool;
+    }
+
+    function isValidLiveTelemetry(data) {
+      return data.levelPercent is int && data.levelPercent >= 0 && data.levelPercent <= 100 &&
+             isValidProbesMap(data.probes) &&
+             data.flowLPM is number && data.flowLPM >= 0 && data.flowLPM <= 500 &&
+             data.totalLiters is number && data.totalLiters >= 0 && data.totalLiters <= 10000000 &&
+             data.pulses is int && data.pulses >= 0 &&
+             isValidFsmState(data.fsmState) &&
+             data.inValve is bool &&
+             data.outValve is bool &&
+             data.pump is bool &&
+             data.alarm is bool &&
+             data.probeFault is bool &&
+             data.dryRunFault is bool &&
+             data.fullStabilitySec is int && data.fullStabilitySec >= 0 && data.fullStabilitySec <= 3 &&
+             data.dryRunSec is int && data.dryRunSec >= 0 && data.dryRunSec <= 86400 &&
+             data.oledLines is list && data.oledLines.size() <= 4 &&
+             (data.oledLines.size() == 0 || (data.oledLines[0] is string && data.oledLines[0].size() <= 64)) &&
+             data.bootSessionId is string && data.bootSessionId.size() <= 64 &&
+             data.deviceIp is string && data.deviceIp.size() <= 64 &&
+             data.heartbeatSeq is int && data.heartbeatSeq >= 0 &&
+             data.uptimeMs is int && data.uptimeMs >= 0 &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidCommandDoc(data) {
+      return isValidScadaCommand(data.command) &&
+             data.requestId is string && data.requestId.size() >= 3 && data.requestId.size() <= 96 &&
+             data.status is string && data.status in ['PENDING', 'EXECUTED', 'REJECTED'] &&
+             data.targetSessionId is string && data.targetSessionId.size() <= 64 &&
+             data.issuedBy is string && data.issuedBy.size() >= 1 && data.issuedBy.size() <= 128 &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidCommandAck(data) {
+      return data.requestId is string && data.requestId.size() >= 3 && data.requestId.size() <= 96 &&
+             isValidScadaCommand(data.command) &&
+             data.accepted is bool &&
+             data.reason is string && data.reason.size() <= 160 &&
+             isValidFsmState(data.fsmState) &&
+             isValidServerTimestamp(data.processedAt);
+    }
+
+    function isValidSafetyEvent(data) {
+      return isValidCriticalEventType(data.eventType) &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 280 &&
+             isValidFsmState(data.fsmState) &&
+             data.levelPercent is int && data.levelPercent >= 0 && data.levelPercent <= 100 &&
+             data.flowLPM is number && data.flowLPM >= 0 && data.flowLPM <= 500 &&
+             data.bootSessionId is string && data.bootSessionId.size() <= 64 &&
+             data.issuedBy is string && data.issuedBy.size() >= 1 && data.issuedBy.size() <= 128 &&
+             data.authorizedUids is list && data.authorizedUids.size() >= 1 && data.authorizedUids.size() <= 10 &&
+             data.authorizedUids[0] is string &&
+             isValidServerTimestamp(data.createdAt);
+    }
+
+    // --- 1. Parent Device Registry: /devices/{deviceId} ---
+    match /devices/{deviceId} {
+      allow get: if isSignedIn() &&
+                    isValidId(deviceId) &&
+                    (resource == null || existing().ownerUid == request.auth.uid || request.auth.uid in existing().authorizedUids);
+
+      allow list: if isSignedIn() &&
+                     (existing().ownerUid == request.auth.uid || request.auth.uid in existing().authorizedUids);
+
+      allow create: if isSignedIn() &&
+                       isValidId(deviceId) &&
+                       isValidDeviceRegistry(incoming()) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().keys().hasAll(['ownerUid', 'authorizedUids', 'deviceName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerUid', 'authorizedUids', 'deviceName', 'createdAt', 'updatedAt']);
+
+      allow update: if isSignedIn() &&
+                       isValidId(deviceId) &&
+                       isValidDeviceRegistry(incoming()) &&
+                       existing().ownerUid == request.auth.uid &&
+                       incoming().ownerUid == existing().ownerUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['authorizedUids', 'deviceName', 'updatedAt']);
+
+      allow delete: if isSignedIn() &&
+                       isValidId(deviceId) &&
+                       existing().ownerUid == request.auth.uid;
+
+      // --- 2. Live Telemetry Doc: /devices/{deviceId}/live/telemetry ---
+      match /live/telemetry {
+        allow get: if isSignedIn() &&
+                      isValidId(deviceId) &&
+                      isAuthorizedForDevice(deviceId);
+
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(deviceId) &&
+                         isValidLiveTelemetry(incoming()) &&
+                         incoming().keys().hasAll([
+                           'levelPercent', 'probes', 'flowLPM', 'totalLiters', 'pulses',
+                           'fsmState', 'inValve', 'outValve', 'pump', 'alarm',
+                           'probeFault', 'dryRunFault', 'fullStabilitySec', 'dryRunSec',
+                           'oledLines', 'bootSessionId', 'deviceIp', 'heartbeatSeq',
+                           'uptimeMs', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'levelPercent', 'probes', 'flowLPM', 'totalLiters', 'pulses',
+                           'fsmState', 'inValve', 'outValve', 'pump', 'alarm',
+                           'probeFault', 'dryRunFault', 'fullStabilitySec', 'dryRunSec',
+                           'oledLines', 'bootSessionId', 'deviceIp', 'heartbeatSeq',
+                           'uptimeMs', 'updatedAt'
+                         ]) &&
+                         isAuthorizedForDevice(deviceId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(deviceId) &&
+                         isValidLiveTelemetry(incoming()) &&
+                         incoming().keys().hasOnly([
+                           'levelPercent', 'probes', 'flowLPM', 'totalLiters', 'pulses',
+                           'fsmState', 'inValve', 'outValve', 'pump', 'alarm',
+                           'probeFault', 'dryRunFault', 'fullStabilitySec', 'dryRunSec',
+                           'oledLines', 'bootSessionId', 'deviceIp', 'heartbeatSeq',
+                           'uptimeMs', 'updatedAt'
+                         ]) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'levelPercent', 'probes', 'flowLPM', 'totalLiters', 'pulses',
+                           'fsmState', 'inValve', 'outValve', 'pump', 'alarm',
+                           'probeFault', 'dryRunFault', 'fullStabilitySec', 'dryRunSec',
+                           'oledLines', 'bootSessionId', 'deviceIp', 'heartbeatSeq',
+                           'uptimeMs', 'updatedAt'
+                         ]) &&
+                         isAuthorizedForDevice(deviceId);
+
+        allow delete: if false;
+      }
+
+      // --- 3. Live Command Queue Doc: /devices/{deviceId}/live/command ---
+      match /live/command {
+        allow get: if isSignedIn() &&
+                      isValidId(deviceId) &&
+                      isAuthorizedForDevice(deviceId);
+
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(deviceId) &&
+                         isValidCommandDoc(incoming()) &&
+                         incoming().status == 'PENDING' &&
+                         incoming().issuedBy == request.auth.uid &&
+                         incoming().keys().hasAll(['command', 'requestId', 'status', 'targetSessionId', 'issuedBy', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['command', 'requestId', 'status', 'targetSessionId', 'issuedBy', 'createdAt', 'updatedAt']) &&
+                         isAuthorizedForDevice(deviceId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(deviceId) &&
+                         isValidCommandDoc(incoming()) &&
+                         incoming().keys().hasOnly(['command', 'requestId', 'status', 'targetSessionId', 'issuedBy', 'createdAt', 'updatedAt']) &&
+                         isAuthorizedForDevice(deviceId) && (
+                           // Action 1: Authorized operator dispatches a fresh PENDING command
+                           (incoming().status == 'PENDING' &&
+                            incoming().issuedBy == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['command', 'requestId', 'status', 'targetSessionId', 'issuedBy', 'createdAt', 'updatedAt'])) ||
+                           // Action 2: Authorized ESP32 transitions PENDING command to EXECUTED or REJECTED
+                           (existing().status == 'PENDING' &&
+                            incoming().status in ['EXECUTED', 'REJECTED'] &&
+                            incoming().command == existing().command &&
+                            incoming().requestId == existing().requestId &&
+                            incoming().targetSessionId == existing().targetSessionId &&
+                            incoming().issuedBy == existing().issuedBy &&
+                            incoming().createdAt == existing().createdAt &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+                         );
+
+        allow delete: if false;
+      }
+
+      // --- 4. Live Command ACK Doc: /devices/{deviceId}/live/command_ack ---
+      match /live/command_ack {
+        allow get: if isSignedIn() &&
+                      isValidId(deviceId) &&
+                      isAuthorizedForDevice(deviceId);
+
+        allow list: if false;
+
+        allow create: if isSignedIn() &&
+                         isValidId(deviceId) &&
+                         isValidCommandAck(incoming()) &&
+                         incoming().keys().hasAll(['requestId', 'command', 'accepted', 'reason', 'fsmState', 'processedAt']) &&
+                         incoming().keys().hasOnly(['requestId', 'command', 'accepted', 'reason', 'fsmState', 'processedAt']) &&
+                         isAuthorizedForDevice(deviceId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(deviceId) &&
+                         isValidCommandAck(incoming()) &&
+                         incoming().keys().hasOnly(['requestId', 'command', 'accepted', 'reason', 'fsmState', 'processedAt']) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['requestId', 'command', 'accepted', 'reason', 'fsmState', 'processedAt']) &&
+                         isAuthorizedForDevice(deviceId);
+
+        allow delete: if false;
+      }
+
+      // --- 5. Critical Safety Audit Log: /devices/{deviceId}/events/{eventId} ---
+      match /events/{eventId} {
+        allow get: if isSignedIn() &&
+                      isValidId(deviceId) &&
+                      isValidId(eventId) &&
+                      request.auth.uid in existing().authorizedUids;
+
+        allow list: if isSignedIn() &&
+                       request.auth.uid in existing().authorizedUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(deviceId) &&
+                         isValidId(eventId) &&
+                         isValidSafetyEvent(incoming()) &&
+                         incoming().issuedBy == request.auth.uid &&
+                         request.auth.uid in incoming().authorizedUids &&
+                         incoming().keys().hasAll(['eventType', 'message', 'fsmState', 'levelPercent', 'flowLPM', 'bootSessionId', 'issuedBy', 'authorizedUids', 'createdAt']) &&
+                         incoming().keys().hasOnly(['eventType', 'message', 'fsmState', 'levelPercent', 'flowLPM', 'bootSessionId', 'issuedBy', 'authorizedUids', 'createdAt']) &&
+                         isAuthorizedForDevice(deviceId);
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

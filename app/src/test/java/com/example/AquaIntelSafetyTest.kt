@@ -5,8 +5,14 @@ import com.example.data.models.FsmState
 import com.example.data.models.ProbeStates
 import com.example.data.models.ScadaCommand
 import com.example.data.models.ScadaSafetyEngine
+import com.example.data.models.SmartAdvisorTone
+import com.example.data.models.SmartQuickAction
+import com.example.data.models.SmartTankAdvisor
 import com.example.data.models.TelemetryData
+import com.example.data.models.TransportMode
+import com.example.data.models.WatchdogState
 import com.example.network.AquaWebSocketClient
+import com.example.network.ConnectionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -234,6 +240,171 @@ class AquaIntelSafetyTest {
         )
         assertTrue(
             ScadaSafetyEngine.validateCommand(ScadaCommand.STOP_ALL, autoTelemetry, isOffline = true) is CommandGuardResult.Blocked
+        )
+    }
+
+    // --- 5. Firebase Cloud Safety: Cache-Safe Watchdog & requestId ACK Filtering ---
+
+    @Test
+    fun `cached Firestore snapshots never reset or clear Offline Watchdog`() {
+        val sample = TelemetryData(
+            levelPercent = 40,
+            probes = ProbeStates.forLevel(40, false),
+            fsmState = FsmState.STATE_FILLING,
+            heartbeatSeq = 10L,
+            bootSessionId = "esp32-boot-1"
+        )
+        assertFalse(
+            "Cached Firestore telemetry MUST NEVER advance the Offline Watchdog",
+            ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
+                isFromCache = true,
+                previousServerTelemetry = null,
+                incoming = sample
+            )
+        )
+        assertFalse(
+            "Cached Firestore telemetry with higher heartbeatSeq MUST still be rejected by Watchdog",
+            ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
+                isFromCache = true,
+                previousServerTelemetry = sample,
+                incoming = sample.copy(heartbeatSeq = 11L)
+            )
+        )
+    }
+
+    @Test
+    fun `server Firestore snapshots require fresh heartbeatSeq, reboot session, or changed telemetry`() {
+        val first = TelemetryData(
+            levelPercent = 40,
+            probes = ProbeStates.forLevel(40, false),
+            fsmState = FsmState.STATE_FILLING,
+            heartbeatSeq = 10L,
+            bootSessionId = "esp32-boot-1"
+        )
+        assertTrue(
+            "First server-confirmed snapshot should clear Offline Watchdog",
+            ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
+                isFromCache = false,
+                previousServerTelemetry = null,
+                incoming = first
+            )
+        )
+        assertFalse(
+            "Duplicate unchanged server snapshot with same heartbeatSeq must NOT reset watchdog",
+            ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
+                isFromCache = false,
+                previousServerTelemetry = first,
+                incoming = first.copy()
+            )
+        )
+        assertTrue(
+            "Incremented heartbeatSeq from ESP32 5s heartbeat must advance watchdog",
+            ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
+                isFromCache = false,
+                previousServerTelemetry = first,
+                incoming = first.copy(heartbeatSeq = 11L)
+            )
+        )
+        assertTrue(
+            "Changed bootSessionId (ESP32 reboot) must advance watchdog even if heartbeatSeq reset to 1",
+            ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
+                isFromCache = false,
+                previousServerTelemetry = first,
+                incoming = first.copy(heartbeatSeq = 1L, bootSessionId = "esp32-boot-2")
+            )
+        )
+    }
+
+    @Test
+    fun `command ACK reconciliation ignores stale or mismatched requestId and accepts exact match`() {
+        assertFalse(
+            "Mismatched requestId ACK must be ignored",
+            ScadaSafetyEngine.shouldProcessCommandAck(
+                pendingRequestId = "cmd-2002",
+                pendingCommand = ScadaCommand.PUMP_ON,
+                ackRequestId = "cmd-1999",
+                ackCommand = ScadaCommand.PUMP_ON
+            )
+        )
+        assertTrue(
+            "Exact requestId ACK must be processed",
+            ScadaSafetyEngine.shouldProcessCommandAck(
+                pendingRequestId = "cmd-2002",
+                pendingCommand = ScadaCommand.PUMP_ON,
+                ackRequestId = "cmd-2002",
+                ackCommand = ScadaCommand.PUMP_ON
+            )
+        )
+        assertFalse(
+            "ACK arriving with no pending command must be ignored",
+            ScadaSafetyEngine.shouldProcessCommandAck(
+                pendingRequestId = null,
+                pendingCommand = null,
+                ackRequestId = "cmd-2002",
+                ackCommand = ScadaCommand.PUMP_ON
+            )
+        )
+    }
+
+    // --- 6. Smart Tank Advisor: Non-Technical Guidance, Safe Actions & Log Humanizer ---
+
+    @Test
+    fun `SmartTankAdvisor guides non-technical users cleanly across auth, faults, and idle top-up`() {
+        val online = WatchdogState(isOffline = false)
+        val idleTank = TelemetryData(
+            levelPercent = 75,
+            probes = ProbeStates.forLevel(75, false),
+            fsmState = FsmState.STATE_IDLE,
+            outValve = true
+        )
+
+        val authAdvice = SmartTankAdvisor.evaluate(
+            telemetry = idleTank,
+            watchdog = WatchdogState(isOffline = true),
+            connectionState = ConnectionState.AUTH_REQUIRED,
+            transportMode = TransportMode.FIREBASE_CLOUD,
+            cloudAuthRequired = true,
+            useFiveProbes = false
+        )
+        assertEquals(SmartQuickAction.GOOGLE_SIGN_IN, authAdvice.primaryAction?.action)
+        assertEquals(SmartQuickAction.TRY_DEMO, authAdvice.secondaryAction?.action)
+
+        val idleAdvice = SmartTankAdvisor.evaluate(
+            telemetry = idleTank,
+            watchdog = online,
+            connectionState = ConnectionState.CONNECTED,
+            transportMode = TransportMode.FIREBASE_CLOUD,
+            cloudAuthRequired = false,
+            useFiveProbes = false
+        )
+        assertEquals(SmartAdvisorTone.HEALTHY, idleAdvice.tone)
+        assertEquals(SmartQuickAction.SAFE_TOP_UP, idleAdvice.primaryAction?.action)
+
+        val dryRunAdvice = SmartTankAdvisor.evaluate(
+            telemetry = idleTank.copy(fsmState = FsmState.STATE_DRY_RUN_FAULT, dryRunFault = true),
+            watchdog = online,
+            connectionState = ConnectionState.CONNECTED,
+            transportMode = TransportMode.FIREBASE_CLOUD,
+            cloudAuthRequired = false,
+            useFiveProbes = false
+        )
+        assertEquals(SmartAdvisorTone.CRITICAL, dryRunAdvice.tone)
+        assertEquals(SmartQuickAction.RESET_FAULT, dryRunAdvice.primaryAction?.action)
+        assertTrue("Dry-run guidance must include plain-English checklist steps", dryRunAdvice.checklistSteps.size >= 2)
+    }
+
+    @Test
+    fun `SmartTankAdvisor estimates fill time and translates technical logs to plain English`() {
+        val eta = SmartTankAdvisor.estimateFillMinutes(levelPercent = 40, flowLpm = 5.0f)
+        assertTrue("ETA should report friendly minutes/hours", eta != null && eta.startsWith("Est."))
+        assertEquals(null, SmartTankAdvisor.estimateFillMinutes(levelPercent = 100, flowLpm = 5.0f))
+        assertEquals(null, SmartTankAdvisor.estimateFillMinutes(levelPercent = 40, flowLpm = 0.0f))
+
+        assertTrue(
+            SmartTankAdvisor.humanizeLogMessage("FSM -> STATE_FULL (100%)").contains("100% Full")
+        )
+        assertTrue(
+            SmartTankAdvisor.humanizeLogMessage("BLOCKED [PUMP ON]: IN_VALVE is closed (Dead-Head Guard)").contains("Pump protection")
         )
     }
 }

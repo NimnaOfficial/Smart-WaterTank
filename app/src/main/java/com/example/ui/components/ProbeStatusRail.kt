@@ -8,7 +8,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,6 +31,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -41,18 +41,14 @@ import com.example.data.models.ProbeChannel
 import com.example.data.models.ProbeStates
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.OledHairline
-import com.example.ui.theme.OledTileActive
-import com.example.ui.theme.OledTileLocked
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
 /**
- * Dual-coded BC547 Conductive Probe Diagnostic Rail aligned vertically to the tank vessel's
- * 100% / 75% / 40% / 20% / (optional 10% P0) checkpoints.
- * - Uses graphicsLayer for fault pulsing (zero layout recomposition per frame)
+ * 3.0 Borderless BC547 Conductive Probe Diagnostic Rail:
+ * - Zero row box borders; wet and fault channels glow softly against pure #000000
  * - Unreported P0 renders cleanly as "N/A" with RemoveCircleOutline icon
  */
 @Composable
@@ -66,7 +62,6 @@ fun ProbeStatusRail(
     }
     val hasAnyFault = remember(channels) { channels.any { it.isFault } }
 
-    // Only run infinite pulse animation when an active wiring fault exists
     val pulseAlphaState: State<Float> = if (hasAnyFault) {
         rememberInfiniteTransition(label = "probe_fault_pulse").animateFloat(
             initialValue = 0.50f,
@@ -91,7 +86,8 @@ fun ProbeStatusRail(
             text = if (useFiveProbes) "BC547 PROBES · 5-CH" else "BC547 PROBES · 4-CH",
             style = MaterialTheme.typography.labelMedium,
             fontSize = 10.sp,
-            color = TextSecondary
+            letterSpacing = 1.sp,
+            color = TextMuted
         )
 
         Column(
@@ -141,16 +137,11 @@ private fun ProbeChannelRow(
         else -> Icons.Default.RadioButtonUnchecked
     }
 
-    val bgColor = when {
-        !channel.isReported -> OledTileLocked
+    val rowWash = when {
+        !channel.isReported -> Color.Transparent
         channel.isFault -> ErrorRed.copy(alpha = 0.16f)
-        channel.isWet -> OledTileActive
-        else -> OledTileLocked
-    }
-    val borderColor = when {
-        channel.isFault -> ErrorRed.copy(alpha = 0.85f)
-        channel.isWet -> accent.copy(alpha = 0.35f)
-        else -> OledHairline
+        channel.isWet -> accent.copy(alpha = 0.10f)
+        else -> Color.Transparent
     }
 
     Row(
@@ -159,12 +150,7 @@ private fun ProbeChannelRow(
             .graphicsLayer {
                 alpha = if (channel.isFault) pulseAlphaState.value else 1f
             }
-            .background(color = bgColor, shape = RoundedCornerShape(10.dp))
-            .border(
-                width = if (channel.isFault) 1.25.dp else 1.dp,
-                color = borderColor,
-                shape = RoundedCornerShape(10.dp)
-            )
+            .background(color = rowWash, shape = RoundedCornerShape(10.dp))
             .padding(horizontal = 8.dp, vertical = 5.dp)
             .testTag("probe_${channel.id.lowercase()}"),
         verticalAlignment = Alignment.CenterVertically,
@@ -172,13 +158,13 @@ private fun ProbeChannelRow(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             Icon(
                 imageVector = statusIcon,
                 contentDescription = "${channel.id} $statusText",
                 tint = accent,
-                modifier = Modifier.size(13.dp)
+                modifier = Modifier.size(14.dp)
             )
             Column {
                 Text(

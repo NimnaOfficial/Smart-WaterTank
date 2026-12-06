@@ -41,8 +41,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.OledHairlineStrong
-import com.example.ui.theme.OledTileActive
 import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
@@ -50,7 +48,8 @@ import com.example.ui.theme.WarningAmber
 import kotlin.math.sin
 
 /**
- * OLED Precision Telemetry BC547 Stepped Water Tank Visualizer:
+ * 3.0 Pure-Black Frameless Liquid Column Visualizer:
+ * - Zero harsh outer vessel box borders (whisper-light translucent capsule silhouette on #000000)
  * - Spring-animated fill fraction read strictly inside Canvas draw phase (zero layout recomposition)
  * - Dual-sine wave animation ONLY runs while water is moving (pumpOn || flowLpm > 0.1f)
  * - Pre-allocated reusable Path objects (reset per frame, zero GC allocations)
@@ -65,11 +64,11 @@ fun WaterTankVisualizer(
     liquidColor: Color = ElectricCyan,
     isProbeFault: Boolean = false,
     fullStabilitySec: Int = 0,
+    simpleMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val clampedLevel = levelPercent.coerceIn(0, 100)
 
-    // Draw-phase read: keep as State<Float> so only Canvas redraws on animation frames
     val fillFractionState: State<Float> = animateFloatAsState(
         targetValue = clampedLevel / 100f,
         animationSpec = spring(
@@ -91,7 +90,6 @@ fun WaterTankVisualizer(
         label = "tankLiquidColor"
     )
 
-    // Gate wave animation strictly on active flow to save GPU/battery and communicate motion
     val isFlowing = pumpOn || flowLpm > 0.1f
     val wavePhaseState: State<Float> = if (isFlowing) {
         rememberInfiniteTransition(label = "wave").animateFloat(
@@ -107,16 +105,14 @@ fun WaterTankVisualizer(
         remember { mutableFloatStateOf(0f) }
     }
 
-    // Pre-allocated Path objects to eliminate per-frame allocations
     val tankPath = remember { Path() }
     val primaryWavePath = remember { Path() }
     val secondaryWavePath = remember { Path() }
-    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 7f), 0f) }
 
     val checkpoints = remember(useFiveProbes) {
         if (useFiveProbes) listOf(10, 20, 40, 75, 100) else listOf(20, 40, 75, 100)
     }
-    val borderColor = if (isProbeFault) ErrorRed else OledHairlineStrong
 
     Box(
         modifier = modifier.size(width = 138.dp, height = 212.dp),
@@ -125,11 +121,11 @@ fun WaterTankVisualizer(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
-            val tankWidth = w * 0.78f
-            val tankHeight = h * 0.90f
+            val tankWidth = w * 0.80f
+            val tankHeight = h * 0.92f
             val left = (w - tankWidth) / 2f
             val top = (h - tankHeight) / 2f
-            val cornerPx = 16.dp.toPx()
+            val cornerPx = 28.dp.toPx()
 
             tankPath.reset()
             tankPath.addRoundRect(
@@ -139,10 +135,18 @@ fun WaterTankVisualizer(
                 )
             )
 
-            // Recessed OLED tank vessel backdrop
+            // Whisper-soft borderless glass vessel silhouette on #000000
             drawPath(
                 path = tankPath,
-                color = OledTileActive.copy(alpha = 0.7f)
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.055f),
+                        Color.White.copy(alpha = 0.025f),
+                        animatedLiquidColor.copy(alpha = 0.06f)
+                    ),
+                    startY = top,
+                    endY = top + tankHeight
+                )
             )
 
             val fillFraction = fillFractionState.value.coerceIn(0f, 1f)
@@ -151,10 +155,9 @@ fun WaterTankVisualizer(
 
             clipPath(tankPath) {
                 if (fillFraction > 0.005f) {
-                    val amplitudePrimary = if (isFlowing) 3.5f else 0f
-                    val amplitudeSecondary = if (isFlowing) 2.2f else 0f
+                    val amplitudePrimary = if (isFlowing) 3.8f else 0f
+                    val amplitudeSecondary = if (isFlowing) 2.4f else 0f
 
-                    // Secondary back wave (only drawn when flowing for depth)
                     if (isFlowing) {
                         secondaryWavePath.reset()
                         secondaryWavePath.moveTo(left, fillY)
@@ -175,7 +178,6 @@ fun WaterTankVisualizer(
                         )
                     }
 
-                    // Primary liquid fill (calm horizontal plane when idle, smooth sine when flowing)
                     primaryWavePath.reset()
                     primaryWavePath.moveTo(left, fillY)
                     if (isFlowing) {
@@ -198,79 +200,86 @@ fun WaterTankVisualizer(
                         path = primaryWavePath,
                         brush = Brush.verticalGradient(
                             colors = listOf(
-                                animatedLiquidColor.copy(alpha = 0.58f),
-                                animatedLiquidColor.copy(alpha = 0.88f)
+                                animatedLiquidColor.copy(alpha = 0.62f),
+                                animatedLiquidColor.copy(alpha = 0.90f)
                             ),
                             startY = fillY,
                             endY = top + tankHeight
                         )
                     )
 
-                    // Subtle liquid meniscus highlight
+                    // Luminous liquid meniscus highlight
                     drawLine(
-                        color = Color.White.copy(alpha = 0.35f),
-                        start = Offset(left + 4.dp.toPx(), fillY),
-                        end = Offset(left + tankWidth - 4.dp.toPx(), fillY),
-                        strokeWidth = 1.dp.toPx()
+                        color = Color.White.copy(alpha = 0.50f),
+                        start = Offset(left + 6.dp.toPx(), fillY),
+                        end = Offset(left + tankWidth - 6.dp.toPx(), fillY),
+                        strokeWidth = 1.25.dp.toPx(),
+                        cap = StrokeCap.Round
                     )
                 }
 
-                // Stepped BC547 checkpoint guide lines inside vessel
+                // Subtle internal level guide lines (only in Pro mode for clean Simple look)
+                if (!simpleMode) {
+                    checkpoints.forEach { cp ->
+                        val cpY = top + tankHeight * (1f - cp / 100f)
+                        val isSubmerged = clampedLevel >= cp
+                        val tickColor = when {
+                            cp == 100 && isSubmerged -> SuccessGreen.copy(alpha = 0.8f)
+                            cp <= 20 && !isSubmerged -> ErrorRed.copy(alpha = 0.5f)
+                            isSubmerged -> Color.White.copy(alpha = 0.32f)
+                            else -> Color.White.copy(alpha = 0.12f)
+                        }
+                        drawLine(
+                            color = tickColor,
+                            start = Offset(left + 8.dp.toPx(), cpY),
+                            end = Offset(left + tankWidth - 8.dp.toPx(), cpY),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = dashEffect
+                        )
+                    }
+                }
+            }
+
+            // External probe alignment ticks (Pro mode only — keeps Simple tank ultra-clean)
+            if (!simpleMode) {
                 checkpoints.forEach { cp ->
                     val cpY = top + tankHeight * (1f - cp / 100f)
-                    val isSubmerged = clampedLevel >= cp
-                    val tickColor = when {
-                        cp == 100 && isSubmerged -> SuccessGreen.copy(alpha = 0.9f)
-                        cp <= 20 && !isSubmerged -> ErrorRed.copy(alpha = 0.6f)
-                        isSubmerged -> Color.White.copy(alpha = 0.45f)
-                        else -> Color.White.copy(alpha = 0.18f)
-                    }
+                    val active = clampedLevel >= cp
                     drawLine(
-                        color = tickColor,
-                        start = Offset(left + 5.dp.toPx(), cpY),
-                        end = Offset(left + tankWidth - 5.dp.toPx(), cpY),
-                        strokeWidth = 1.dp.toPx(),
-                        pathEffect = dashEffect
+                        color = if (active) animatedLiquidColor else Color.White.copy(alpha = 0.18f),
+                        start = Offset(left + tankWidth + 3.dp.toPx(), cpY),
+                        end = Offset(left + tankWidth + 10.dp.toPx(), cpY),
+                        strokeWidth = 2.dp.toPx(),
+                        cap = StrokeCap.Round
                     )
                 }
             }
 
-            // External probe alignment ticks pointing toward ProbeStatusRail on right wall
-            checkpoints.forEach { cp ->
-                val cpY = top + tankHeight * (1f - cp / 100f)
-                val active = clampedLevel >= cp
-                drawLine(
-                    color = if (active) animatedLiquidColor else Color.White.copy(alpha = 0.25f),
-                    start = Offset(left + tankWidth + 2.dp.toPx(), cpY),
-                    end = Offset(left + tankWidth + 11.dp.toPx(), cpY),
-                    strokeWidth = 2.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-            }
-
-            // Glass vertical reflection
+            // Soft glass specular shimmer
             drawRoundRect(
-                color = Color.White.copy(alpha = 0.09f),
-                topLeft = Offset(left + 7.dp.toPx(), top + 10.dp.toPx()),
-                size = Size(3.dp.toPx(), tankHeight - 20.dp.toPx()),
+                color = Color.White.copy(alpha = 0.08f),
+                topLeft = Offset(left + 9.dp.toPx(), top + 16.dp.toPx()),
+                size = Size(3.dp.toPx(), tankHeight - 32.dp.toPx()),
                 cornerRadius = CornerRadius(2.dp.toPx())
             )
 
-            // Vessel outline
-            drawPath(
-                path = tankPath,
-                color = borderColor,
-                style = Stroke(width = 1.5.dp.toPx())
-            )
+            // Only show fault alert rim when an actual probe wiring fault exists
+            if (isProbeFault) {
+                drawPath(
+                    path = tankPath,
+                    color = ErrorRed.copy(alpha = 0.75f),
+                    style = Stroke(width = 1.5.dp.toPx())
+                )
+            }
 
             // 3-Second Full Stability Check Progress Ring Overlay
             if (fullStabilitySec in 1..2) {
-                val ringRadius = 42.dp.toPx()
+                val ringRadius = 44.dp.toPx()
                 val ringTopLeft = Offset(center.x - ringRadius, center.y - ringRadius)
                 val ringSize = Size(ringRadius * 2f, ringRadius * 2f)
 
                 drawArc(
-                    color = WarningAmber.copy(alpha = 0.2f),
+                    color = WarningAmber.copy(alpha = 0.22f),
                     startAngle = -90f,
                     sweepAngle = 360f,
                     useCenter = false,
@@ -290,27 +299,40 @@ fun WaterTankVisualizer(
             }
         }
 
-        // Exact Stepped BC547 Level Readout (Tabular JetBrains Mono)
+        // Exact Stepped Level Readout (Crisp Tabular JetBrains Mono)
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                text = if (isProbeFault) "ERR" else "$clampedLevel%",
+                text = if (isProbeFault) "!" else "$clampedLevel%",
                 style = MaterialTheme.typography.displaySmall,
+                fontSize = if (simpleMode) 44.sp else 36.sp,
                 color = if (isProbeFault) ErrorRed else TextPrimary
             )
             Text(
-                text = when {
-                    isProbeFault -> "PROBE FAULT"
-                    fullStabilitySec in 1..2 -> "STABLE $fullStabilitySec/3s"
-                    isFlowing -> "FLOW ACTIVE"
-                    else -> "BC547 STEP"
+                text = if (simpleMode) {
+                    when {
+                        isProbeFault -> "CHECK SENSOR"
+                        fullStabilitySec in 1..2 -> "CONFIRMING $fullStabilitySec/3s"
+                        isFlowing -> "FILLING"
+                        clampedLevel >= 100 -> "FULL"
+                        else -> "READY"
+                    }
+                } else {
+                    when {
+                        isProbeFault -> "PROBE FAULT"
+                        fullStabilitySec in 1..2 -> "STABLE $fullStabilitySec/3s"
+                        isFlowing -> "FLOW ACTIVE"
+                        else -> "BC547 STEP"
+                    }
                 },
                 style = MaterialTheme.typography.labelSmall,
-                fontSize = 9.sp,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
                 color = when {
                     isProbeFault -> ErrorRed
                     fullStabilitySec in 1..2 -> WarningAmber
                     isFlowing -> ElectricCyan
+                    clampedLevel >= 100 && simpleMode -> SuccessGreen
                     else -> TextMuted
                 }
             )
