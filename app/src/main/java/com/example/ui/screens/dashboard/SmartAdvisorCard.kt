@@ -25,10 +25,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Science
@@ -315,7 +315,7 @@ private fun SmartActionButton(
         SmartQuickAction.RESUME_AUTO -> Icons.Default.Tune
         SmartQuickAction.RESET_FAULT -> Icons.Default.Refresh
         SmartQuickAction.RECONNECT -> Icons.Default.Refresh
-        SmartQuickAction.GOOGLE_SIGN_IN -> Icons.Default.Login
+        SmartQuickAction.GOOGLE_SIGN_IN -> Icons.AutoMirrored.Filled.Login
         SmartQuickAction.TRY_DEMO -> Icons.Default.Science
         SmartQuickAction.SWITCH_LOCAL_LAN -> Icons.Default.PlayArrow
     }

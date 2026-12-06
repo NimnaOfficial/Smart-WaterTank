@@ -18,10 +18,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.SensorsOff
@@ -263,7 +263,7 @@ private fun CloudAuthRequiredBanner(
                 Spacer(Modifier.width(8.dp))
                 Text("Signing in...", style = MaterialTheme.typography.labelLarge)
             } else {
-                Icon(Icons.Default.Login, contentDescription = "Sign in with Google", modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.Login, contentDescription = "Sign in with Google", modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Sign in with Google", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
             }

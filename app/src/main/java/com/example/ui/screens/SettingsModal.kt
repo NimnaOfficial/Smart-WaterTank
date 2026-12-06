@@ -25,18 +25,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Login
-import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Science
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -370,7 +370,7 @@ fun SettingsModal(
                                         contentColor = ErrorRed
                                     )
                                 ) {
-                                    Icon(Icons.Default.Logout, contentDescription = "Sign Out", modifier = Modifier.size(16.dp))
+                                    Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Sign Out", modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
                                     Text("Out", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                                 }
@@ -391,7 +391,7 @@ fun SettingsModal(
                                     if (isAuthLoading) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
                                     } else {
-                                        Icon(Icons.Default.Login, contentDescription = "Sign In", modifier = Modifier.size(16.dp))
+                                        Icon(Icons.AutoMirrored.Filled.Login, contentDescription = "Sign In", modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
                                         Text("Sign In", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                                     }
@@ -538,7 +538,7 @@ fun SettingsModal(
                                 Spacer(Modifier.width(8.dp))
                                 Text("Writing Cloud Loopback...", style = MaterialTheme.typography.labelLarge)
                             } else {
-                                Icon(Icons.Default.Send, contentDescription = "Cloud Loopback Test", modifier = Modifier.size(18.dp))
+                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Cloud Loopback Test", modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text("Write Test Telemetry (Cloud Loopback)", style = MaterialTheme.typography.labelLarge)
                             }

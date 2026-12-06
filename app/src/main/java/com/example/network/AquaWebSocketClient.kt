@@ -96,9 +96,9 @@ class AquaWebSocketClient : AquaTransport {
 
         try {
             webSocket = client.newWebSocket(request, object : WebSocketListener() {
-                override fun onOpen(ws: WebSocket, response: Response) {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
                     synchronized(connectionLock) {
-                        if (this@AquaWebSocketClient.webSocket !== ws) return
+                        if (this@AquaWebSocketClient.webSocket !== webSocket) return
                         reconnectAttempts = 0
                         reconnectJob?.cancel()
                         reconnectJob = null
@@ -107,14 +107,14 @@ class AquaWebSocketClient : AquaTransport {
                     runCatching { Log.d(TAG, "WebSocket connected to $url") }
                 }
 
-                override fun onMessage(ws: WebSocket, text: String) {
-                    if (this@AquaWebSocketClient.webSocket !== ws) return
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (this@AquaWebSocketClient.webSocket !== webSocket) return
                     scope.launch { _messages.send(text) }
                 }
 
-                override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     synchronized(connectionLock) {
-                        if (this@AquaWebSocketClient.webSocket !== ws) return
+                        if (this@AquaWebSocketClient.webSocket !== webSocket) return
                         this@AquaWebSocketClient.webSocket = null
                         _connectionState.value = ConnectionState.ERROR
                         if (!intentionalDisconnect) {
@@ -126,19 +126,19 @@ class AquaWebSocketClient : AquaTransport {
                     }
                 }
 
-                override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                    if (this@AquaWebSocketClient.webSocket !== ws) return
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    if (this@AquaWebSocketClient.webSocket !== webSocket) return
                     runCatching { Log.d(TAG, "WebSocket closing: $reason") }
                     try {
-                        ws.close(1000, null)
+                        webSocket.close(1000, null)
                     } catch (e: Exception) {
                         runCatching { Log.w(TAG, "Error closing WebSocket: ${e.message}") }
                     }
                 }
 
-                override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     synchronized(connectionLock) {
-                        if (this@AquaWebSocketClient.webSocket !== ws) return
+                        if (this@AquaWebSocketClient.webSocket !== webSocket) return
                         this@AquaWebSocketClient.webSocket = null
                         _connectionState.value = ConnectionState.DISCONNECTED
                         if (!intentionalDisconnect) {

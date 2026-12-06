@@ -8,10 +8,10 @@
             <InsightsFilterSettings>
               <option name="connection">
                 <ConnectionSetting>
-                  <option name="appId" value="PLACEHOLDER" />
-                  <option name="mobileSdkAppId" value="" />
-                  <option name="projectId" value="" />
-                  <option name="projectNumber" value="" />
+                  <option name="appId" value="com.aistudio.aquaintel.control" />
+                  <option name="mobileSdkAppId" value="1:81604511073:android:edbc41ffc8d81258383120" />
+                  <option name="projectId" value="gen-lang-client-0430407640" />
+                  <option name="projectNumber" value="81604511073" />
                 </ConnectionSetting>
               </option>
               <option name="signal" value="SIGNAL_UNSPECIFIED" />
