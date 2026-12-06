@@ -8,6 +8,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,8 +26,10 @@ import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Water
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -56,10 +59,12 @@ import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.SettingsModal
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.AquaIntelTheme
-import com.example.ui.theme.CyberDarkBg
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.NeonGreen
+import com.example.ui.theme.OledCanvas
+import com.example.ui.theme.OledHairline
+import com.example.ui.theme.OledTileActive
+import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarningAmber
@@ -78,22 +83,25 @@ class MainActivity : ComponentActivity() {
                 val context = LocalContext.current
                 val snackbarHostState = remember { SnackbarHostState() }
 
-                val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
-                val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
-                val watchdogState by viewModel.watchdogState.collectAsStateWithLifecycle()
-                val systemMetrics by viewModel.systemMetrics.collectAsStateWithLifecycle()
-                val appConfig by viewModel.appConfig.collectAsStateWithLifecycle()
-                val pendingCommandName by viewModel.pendingCommandName.collectAsStateWithLifecycle()
-
+                // Single @Immutable state collection for Compose strong skipping
+                val uiState by viewModel.dashboardUiState.collectAsStateWithLifecycle()
                 val snapshots by viewModel.recentSnapshots.collectAsStateWithLifecycle(initialValue = emptyList())
                 val activityLogs by viewModel.activityLogs.collectAsStateWithLifecycle(initialValue = emptyList())
 
+                // Remembered stable method references (zero lambda re-allocation per recomposition)
+                val onDispatchCommand = remember(viewModel) { viewModel::dispatchCommand }
+                val onReconnect = remember(viewModel) { viewModel::reconnectNow }
+                val onEnableSimulator = remember(viewModel) { { viewModel.toggleSimulationMode(true) } }
+                val onClearLogs = remember(viewModel) { viewModel::clearActivityLogs }
+                val onSaveEndpoint = remember(viewModel) { viewModel::updateServerEndpoint }
+                val onToggleSim = remember(viewModel) { viewModel::toggleSimulationMode }
+                val onToggleFiveProbes = remember(viewModel) { viewModel::toggleUseFiveProbes }
+                val onSelectSteppedLevel = remember(viewModel) { viewModel::setSimulatedSteppedLevel }
+                val onTriggerQa = remember(viewModel) { viewModel::triggerQaScenario }
+                val onRestoreWifi = remember(viewModel) { viewModel::restoreSimulatedWifi }
+
                 var selectedTab by remember { mutableStateOf("DASHBOARD") }
                 var isSettingsOpen by remember { mutableStateOf(false) }
-
-                BackHandler(enabled = isSettingsOpen) {
-                    isSettingsOpen = false
-                }
 
                 BackHandler(enabled = !isSettingsOpen && selectedTab != "DASHBOARD") {
                     selectedTab = "DASHBOARD"
@@ -107,13 +115,13 @@ class MainActivity : ComponentActivity() {
 
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
-                    containerColor = CyberDarkBg,
+                    containerColor = OledCanvas,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     topBar = {
                         AquaTopBar(
-                            connectionState = connectionState,
-                            watchdogState = watchdogState,
-                            simulationMode = appConfig.simulationMode,
+                            connectionState = uiState.connectionState,
+                            watchdogState = uiState.watchdog,
+                            simulationMode = uiState.simulationMode,
                             onOpenSettings = { isSettingsOpen = true }
                         )
                     },
@@ -132,15 +140,10 @@ class MainActivity : ComponentActivity() {
                         when (selectedTab) {
                             "DASHBOARD" -> {
                                 DashboardScreen(
-                                    telemetry = telemetry,
-                                    connectionState = connectionState,
-                                    watchdogState = watchdogState,
-                                    systemMetrics = systemMetrics,
-                                    appConfig = appConfig,
-                                    pendingCommandName = pendingCommandName,
-                                    onDispatchCommand = { cmd -> viewModel.dispatchCommand(cmd) },
-                                    onReconnect = { viewModel.reconnectNow() },
-                                    onEnableSimulator = { viewModel.toggleSimulationMode(true) }
+                                    uiState = uiState,
+                                    onDispatchCommand = onDispatchCommand,
+                                    onReconnect = onReconnect,
+                                    onEnableSimulator = onEnableSimulator
                                 )
                             }
 
@@ -148,23 +151,25 @@ class MainActivity : ComponentActivity() {
                                 AnalyticsLogsScreen(
                                     snapshots = snapshots,
                                     activityLogs = activityLogs,
-                                    onClearLogs = { viewModel.clearActivityLogs() }
+                                    onClearLogs = onClearLogs
                                 )
                             }
                         }
 
                         SettingsModal(
                             isOpen = isSettingsOpen,
-                            config = appConfig,
-                            currentLevelPercent = telemetry.levelPercent,
-                            isSimulatedOffline = watchdogState.simulatedOffline,
+                            config = uiState.appConfig,
+                            connectionState = uiState.connectionState,
+                            latencyMs = uiState.systemMetrics.latencyMs,
+                            currentLevelPercent = uiState.telemetry.levelPercent,
+                            isSimulatedOffline = uiState.watchdog.simulatedOffline,
                             onDismiss = { isSettingsOpen = false },
-                            onSaveServerEndpoint = { ip, port -> viewModel.updateServerEndpoint(ip, port) },
-                            onToggleSimulation = { enabled -> viewModel.toggleSimulationMode(enabled) },
-                            onToggleFiveProbes = { enabled -> viewModel.toggleUseFiveProbes(enabled) },
-                            onSelectSimulatedSteppedLevel = { pct -> viewModel.setSimulatedSteppedLevel(pct) },
-                            onTriggerQaScenario = { scenario -> viewModel.triggerQaScenario(scenario) },
-                            onRestoreSimulatedWifi = { viewModel.restoreSimulatedWifi() }
+                            onSaveServerEndpoint = onSaveEndpoint,
+                            onToggleSimulation = onToggleSim,
+                            onToggleFiveProbes = onToggleFiveProbes,
+                            onSelectSimulatedSteppedLevel = onSelectSteppedLevel,
+                            onTriggerQaScenario = onTriggerQa,
+                            onRestoreSimulatedWifi = onRestoreWifi
                         )
                     }
                 }
@@ -183,65 +188,73 @@ fun AquaTopBar(
     val (statusLabel, statusColor) = when {
         watchdogState.isOffline -> "ESP32 OFFLINE · EDGE SAFETY" to ErrorRed
         simulationMode -> "SIMULATOR · v13.0 FSM" to ElectricCyan
-        connectionState == ConnectionState.CONNECTED -> "LIVE ESP32 · v13.0" to NeonGreen
+        connectionState == ConnectionState.CONNECTED -> "LIVE ESP32 · v13.0" to SuccessGreen
         connectionState == ConnectionState.CONNECTING -> "CONNECTING..." to WarningAmber
         else -> "OFFLINE" to ErrorRed
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
+            .background(OledCanvas)
             .statusBarsPadding()
-            .background(CyberDarkBg)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .size(40.dp)
-                .background(AccentBlue.copy(alpha = 0.15f), RoundedCornerShape(12.dp)),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = Icons.Default.Water,
-                contentDescription = "AquaIntel Logo",
-                tint = AccentBlue,
-                modifier = Modifier.size(24.dp)
-            )
-        }
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(OledTileActive, RoundedCornerShape(12.dp))
+                    .border(1.dp, AccentBlue.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Water,
+                    contentDescription = "AquaIntel Logo",
+                    tint = AccentBlue,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
 
-        Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(12.dp))
 
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = statusLabel,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = statusColor,
-                letterSpacing = 0.6.sp
-            )
-            Text(
-                text = "AQUAINTEL v13.0",
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                color = TextPrimary,
-                letterSpacing = 1.sp
-            )
-        }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = statusColor
+                )
+                Text(
+                    text = "AQUAINTEL v13.0",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                    letterSpacing = 0.6.sp
+                )
+            }
 
-        IconButton(
-            onClick = onOpenSettings,
-            modifier = Modifier
-                .size(48.dp)
-                .testTag("open_settings_button")
-        ) {
-            Icon(
-                imageVector = Icons.Default.Settings,
-                contentDescription = "Settings",
-                tint = AccentBlue,
-                modifier = Modifier.size(24.dp)
-            )
+            IconButton(
+                onClick = onOpenSettings,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("open_settings_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "Settings",
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
         }
+        HorizontalDivider(thickness = 1.dp, color = OledHairline)
     }
 }
 
@@ -250,41 +263,72 @@ fun AquaBottomBar(
     selectedTab: String,
     onTabSelected: (String) -> Unit
 ) {
-    NavigationBar(
-        containerColor = CyberDarkBg,
-        tonalElevation = 0.dp,
+    Column(
         modifier = Modifier
-            .navigationBarsPadding()
             .fillMaxWidth()
+            .background(OledCanvas)
     ) {
-        NavigationBarItem(
-            selected = selectedTab == "DASHBOARD",
-            onClick = { onTabSelected("DASHBOARD") },
-            icon = { Icon(Icons.Default.Dashboard, contentDescription = "SCADA Dashboard", modifier = Modifier.size(22.dp)) },
-            label = { Text("SCADA", fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = AccentBlue,
-                selectedTextColor = AccentBlue,
-                indicatorColor = Color.Transparent,
-                unselectedIconColor = TextSecondary,
-                unselectedTextColor = TextSecondary
-            ),
-            modifier = Modifier.testTag("nav_dashboard")
-        )
+        HorizontalDivider(thickness = 1.dp, color = OledHairline)
+        NavigationBar(
+            containerColor = OledCanvas,
+            tonalElevation = 0.dp,
+            modifier = Modifier
+                .navigationBarsPadding()
+                .fillMaxWidth()
+        ) {
+            NavigationBarItem(
+                selected = selectedTab == "DASHBOARD",
+                onClick = { onTabSelected("DASHBOARD") },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.Dashboard,
+                        contentDescription = "SCADA Dashboard",
+                        modifier = Modifier.size(22.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = "SCADA",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontSize = 12.sp
+                    )
+                },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = ElectricCyan,
+                    selectedTextColor = ElectricCyan,
+                    indicatorColor = ElectricCyan.copy(alpha = 0.14f),
+                    unselectedIconColor = TextSecondary,
+                    unselectedTextColor = TextSecondary
+                ),
+                modifier = Modifier.testTag("nav_dashboard")
+            )
 
-        NavigationBarItem(
-            selected = selectedTab == "ANALYTICS",
-            onClick = { onTabSelected("ANALYTICS") },
-            icon = { Icon(Icons.Default.Analytics, contentDescription = "Logs and Trends", modifier = Modifier.size(22.dp)) },
-            label = { Text("Logs & Trends", fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
-            colors = NavigationBarItemDefaults.colors(
-                selectedIconColor = AccentBlue,
-                selectedTextColor = AccentBlue,
-                indicatorColor = Color.Transparent,
-                unselectedIconColor = TextSecondary,
-                unselectedTextColor = TextSecondary
-            ),
-            modifier = Modifier.testTag("nav_analytics")
-        )
+            NavigationBarItem(
+                selected = selectedTab == "ANALYTICS",
+                onClick = { onTabSelected("ANALYTICS") },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.Analytics,
+                        contentDescription = "Logs and Trends",
+                        modifier = Modifier.size(22.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = "Logs & Trends",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontSize = 12.sp
+                    )
+                },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = ElectricCyan,
+                    selectedTextColor = ElectricCyan,
+                    indicatorColor = ElectricCyan.copy(alpha = 0.14f),
+                    unselectedIconColor = TextSecondary,
+                    unselectedTextColor = TextSecondary
+                ),
+                modifier = Modifier.testTag("nav_analytics")
+            )
+        }
     }
 }

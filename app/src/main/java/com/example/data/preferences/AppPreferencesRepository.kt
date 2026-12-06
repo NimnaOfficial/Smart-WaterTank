@@ -1,6 +1,7 @@
 package com.example.data.preferences
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -14,6 +15,7 @@ import java.io.IOException
 
 private val Context.dataStore by preferencesDataStore(name = "aqua_settings")
 
+@Immutable
 data class AppConfig(
     val serverIp: String = "192.168.1.100",
     val serverPort: Int = 8765,

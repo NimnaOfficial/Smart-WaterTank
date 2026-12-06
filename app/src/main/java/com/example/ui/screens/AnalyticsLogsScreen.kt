@@ -20,10 +20,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -33,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,11 +47,13 @@ import com.example.data.local.TelemetrySnapshot
 import com.example.ui.components.ConsumptionChart
 import com.example.ui.components.GlassmorphicCard
 import com.example.ui.theme.AccentBlue
-import com.example.ui.theme.CyberBorder
-import com.example.ui.theme.CyberDarkBg
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.NeonGreen
+import com.example.ui.theme.OledCanvas
+import com.example.ui.theme.OledHairline
+import com.example.ui.theme.OledSurfaceL1
+import com.example.ui.theme.OledTileLocked
+import com.example.ui.theme.SuccessGreen
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -55,6 +62,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private enum class LogFilterCategory(val label: String) {
+    ALL("ALL"),
+    FAULTS("FAULTS"),
+    COMMANDS("COMMANDS"),
+    FSM("FSM")
+}
+
 @Composable
 fun AnalyticsLogsScreen(
     snapshots: List<TelemetrySnapshot>,
@@ -62,39 +76,46 @@ fun AnalyticsLogsScreen(
     onClearLogs: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var selectedFilter by remember { mutableStateOf("ALL") }
-    val filters = listOf("ALL", "COMMAND", "FSM", "FAULT", "WARNING")
+    var selectedFilter by remember { mutableStateOf(LogFilterCategory.ALL) }
 
     val filteredLogs = remember(activityLogs, selectedFilter) {
-        if (selectedFilter == "ALL") activityLogs
-        else activityLogs.filter { it.type.equals(selectedFilter, ignoreCase = true) }
+        when (selectedFilter) {
+            LogFilterCategory.ALL -> activityLogs
+            LogFilterCategory.FAULTS -> activityLogs.filter {
+                val t = it.type.uppercase()
+                t == "FAULT" || t == "ERROR" || t == "WARNING"
+            }
+            LogFilterCategory.COMMANDS -> activityLogs.filter {
+                it.type.equals("COMMAND", ignoreCase = true)
+            }
+            LogFilterCategory.FSM -> activityLogs.filter {
+                it.type.equals("FSM", ignoreCase = true)
+            }
+        }
     }
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .background(CyberDarkBg)
+            .background(OledCanvas)
             .testTag("analytics_screen"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
+        item(key = "chart_card", contentType = "chart_section") {
             GlassmorphicCard(modifier = Modifier.fillMaxWidth()) {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = "BC547 STEPPED LEVEL & YF-S201 FLOW",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = ElectricCyan,
-                        letterSpacing = 1.sp,
-                        modifier = Modifier.padding(bottom = 10.dp)
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ElectricCyan
                     )
                     ConsumptionChart(snapshots = snapshots)
                 }
             }
         }
 
-        item {
+        item(key = "log_header_card", contentType = "log_header") {
             GlassmorphicCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -102,17 +123,15 @@ fun AnalyticsLogsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = "SCADA & OLED EVENT LOG",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = ElectricCyan,
-                                letterSpacing = 1.sp
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ElectricCyan
                             )
                             Text(
-                                text = "${filteredLogs.size} events recorded locally",
-                                fontSize = 11.sp,
+                                text = "${filteredLogs.size} events shown · Room auto-pruned",
+                                style = MaterialTheme.typography.labelSmall,
                                 color = TextMuted
                             )
                         }
@@ -138,52 +157,64 @@ fun AnalyticsLogsScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        filters.forEach { category ->
+                        LogFilterCategory.entries.forEach { category ->
                             val isSelected = selectedFilter == category
+                            val chipAccent = when (category) {
+                                LogFilterCategory.ALL -> ElectricCyan
+                                LogFilterCategory.FAULTS -> ErrorRed
+                                LogFilterCategory.COMMANDS -> SuccessGreen
+                                LogFilterCategory.FSM -> AccentBlue
+                            }
                             FilterChip(
                                 selected = isSelected,
                                 onClick = { selectedFilter = category },
+                                shape = RoundedCornerShape(999.dp),
                                 label = {
                                     Text(
-                                        text = category,
+                                        text = category.label,
+                                        style = MaterialTheme.typography.labelSmall,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = ElectricCyan.copy(alpha = 0.2f),
-                                    selectedLabelColor = ElectricCyan,
-                                    containerColor = CyberDarkBg,
+                                    selectedContainerColor = chipAccent.copy(alpha = 0.18f),
+                                    selectedLabelColor = chipAccent,
+                                    containerColor = OledTileLocked,
                                     labelColor = TextSecondary
                                 ),
                                 border = FilterChipDefaults.filterChipBorder(
                                     enabled = true,
                                     selected = isSelected,
-                                    borderColor = CyberBorder,
-                                    selectedBorderColor = ElectricCyan
+                                    borderColor = OledHairline,
+                                    selectedBorderColor = chipAccent
                                 ),
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
-                                    .testTag("filter_log_${category.lowercase()}")
+                                    .testTag("filter_log_${category.label.lowercase()}")
                             )
                         }
                     }
 
                     if (filteredLogs.isEmpty()) {
-                        Spacer(Modifier.height(4.dp))
+                        Spacer(Modifier.height(2.dp))
                         Text(
                             text = if (activityLogs.isEmpty()) "No SCADA events recorded yet."
-                            else "No $selectedFilter events recorded.",
+                            else "No ${selectedFilter.label} events recorded.",
+                            style = MaterialTheme.typography.bodyMedium,
                             color = TextMuted,
-                            fontSize = 13.sp,
-                            modifier = Modifier.padding(vertical = 8.dp)
+                            modifier = Modifier.padding(vertical = 6.dp)
                         )
                     }
                 }
             }
         }
 
-        items(filteredLogs, key = { it.id }) { log ->
+        items(
+            items = filteredLogs,
+            key = { it.id },
+            contentType = { "log_row" }
+        ) { log ->
             LogItem(log = log)
         }
     }
@@ -191,12 +222,13 @@ fun AnalyticsLogsScreen(
 
 @Composable
 private fun LogItem(log: ActivityLog) {
-    val typeColor = when (log.type.uppercase()) {
-        "COMMAND" -> ElectricCyan
-        "FSM" -> AccentBlue
-        "WARNING" -> WarningAmber
-        "FAULT", "ERROR" -> ErrorRed
-        else -> NeonGreen
+    val upperType = log.type.uppercase()
+    val (typeColor, typeIcon) = when (upperType) {
+        "COMMAND" -> ElectricCyan to Icons.Default.Terminal
+        "FSM" -> AccentBlue to Icons.Default.Sync
+        "WARNING" -> WarningAmber to Icons.Default.WarningAmber
+        "FAULT", "ERROR" -> ErrorRed to Icons.Default.ErrorOutline
+        else -> SuccessGreen to Icons.Default.Info
     }
 
     val timeStr = remember(log.timestamp) {
@@ -206,33 +238,46 @@ private fun LogItem(log: ActivityLog) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(typeColor.copy(alpha = 0.06f), RoundedCornerShape(10.dp))
-            .border(1.dp, typeColor.copy(alpha = 0.22f), RoundedCornerShape(10.dp))
-            .padding(12.dp),
+            .background(OledSurfaceL1, RoundedCornerShape(14.dp))
+            .border(1.dp, typeColor.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text(
-            text = timeStr,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium,
-            color = TextMuted
+        Icon(
+            imageVector = typeIcon,
+            contentDescription = log.type,
+            tint = typeColor,
+            modifier = Modifier.size(16.dp)
         )
-        Text(
-            text = log.type,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = typeColor,
-            modifier = Modifier
-                .background(typeColor.copy(alpha = 0.16f), RoundedCornerShape(5.dp))
-                .padding(horizontal = 6.dp, vertical = 2.dp)
-        )
-        Text(
-            text = log.message,
-            fontSize = 12.sp,
-            color = TextPrimary,
-            modifier = Modifier.weight(1f)
-        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = log.type,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = typeColor,
+                    modifier = Modifier
+                        .background(typeColor.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+                Text(
+                    text = timeStr,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    color = TextMuted
+                )
+            }
+            Text(
+                text = log.message,
+                style = MaterialTheme.typography.bodySmall,
+                fontSize = 12.sp,
+                color = TextPrimary
+            )
+        }
     }
 }
