@@ -49,14 +49,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.models.WatchdogState
 import com.example.network.ConnectionState
 import com.example.ui.screens.AnalyticsLogsScreen
 import com.example.ui.screens.DashboardScreen
-import com.example.ui.screens.EmergencyLeakModal
 import com.example.ui.screens.SettingsModal
 import com.example.ui.theme.AccentBlue
 import com.example.ui.theme.AquaIntelTheme
 import com.example.ui.theme.CyberDarkBg
+import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.NeonGreen
 import com.example.ui.theme.TextPrimary
@@ -79,13 +80,10 @@ class MainActivity : ComponentActivity() {
 
                 val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
                 val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+                val watchdogState by viewModel.watchdogState.collectAsStateWithLifecycle()
                 val systemMetrics by viewModel.systemMetrics.collectAsStateWithLifecycle()
                 val appConfig by viewModel.appConfig.collectAsStateWithLifecycle()
-                val pumpMode by viewModel.pumpMode.collectAsStateWithLifecycle()
-                val isPending by viewModel.isCommandPending.collectAsStateWithLifecycle()
                 val pendingCommandName by viewModel.pendingCommandName.collectAsStateWithLifecycle()
-                val dutyCycleValveOpen by viewModel.dutyCycleValveOpen.collectAsStateWithLifecycle()
-                val dutyCycleSecondsLeft by viewModel.dutyCycleSecondsLeft.collectAsStateWithLifecycle()
 
                 val snapshots by viewModel.recentSnapshots.collectAsStateWithLifecycle(initialValue = emptyList())
                 val activityLogs by viewModel.activityLogs.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -114,6 +112,7 @@ class MainActivity : ComponentActivity() {
                     topBar = {
                         AquaTopBar(
                             connectionState = connectionState,
+                            watchdogState = watchdogState,
                             simulationMode = appConfig.simulationMode,
                             onOpenSettings = { isSettingsOpen = true }
                         )
@@ -135,41 +134,37 @@ class MainActivity : ComponentActivity() {
                                 DashboardScreen(
                                     telemetry = telemetry,
                                     connectionState = connectionState,
+                                    watchdogState = watchdogState,
                                     systemMetrics = systemMetrics,
                                     appConfig = appConfig,
-                                    pumpMode = pumpMode,
-                                    isPending = isPending,
                                     pendingCommandName = pendingCommandName,
-                                    dutyCycleValveOpen = dutyCycleValveOpen,
-                                    dutyCycleSecondsLeft = dutyCycleSecondsLeft,
-                                    onDispatchCommand = { cmd -> viewModel.dispatchCommand(cmd) }
+                                    onDispatchCommand = { cmd -> viewModel.dispatchCommand(cmd) },
+                                    onReconnect = { viewModel.reconnectNow() },
+                                    onEnableSimulator = { viewModel.toggleSimulationMode(true) }
                                 )
                             }
+
                             "ANALYTICS" -> {
                                 AnalyticsLogsScreen(
                                     snapshots = snapshots,
-                                    activityLogs = activityLogs
+                                    activityLogs = activityLogs,
+                                    onClearLogs = { viewModel.clearActivityLogs() }
                                 )
                             }
                         }
 
-                        EmergencyLeakModal(
-                            isVisible = telemetry.leak,
-                            pulses = telemetry.pulses,
-                            flowRateLpm = telemetry.flowRateLpm,
-                            isPending = isPending && pendingCommandName == "RESET_LEAK",
-                            onClearLeakCommand = { viewModel.dispatchCommand("RESET_LEAK") }
-                        )
-
                         SettingsModal(
                             isOpen = isSettingsOpen,
                             config = appConfig,
-                            isSimulatedLeak = telemetry.leak,
+                            currentLevelPercent = telemetry.levelPercent,
+                            isSimulatedOffline = watchdogState.simulatedOffline,
                             onDismiss = { isSettingsOpen = false },
-                            onSaveServerIp = { ip -> viewModel.updateServerIp(ip) },
+                            onSaveServerEndpoint = { ip, port -> viewModel.updateServerEndpoint(ip, port) },
                             onToggleSimulation = { enabled -> viewModel.toggleSimulationMode(enabled) },
-                            onToggleSimulatedLeak = { leak -> viewModel.toggleSimulatedLeak(leak) },
-                            onSimulateWaterLevel = { pct -> viewModel.setSimulatedWaterLevel(pct) }
+                            onToggleFiveProbes = { enabled -> viewModel.toggleUseFiveProbes(enabled) },
+                            onSelectSimulatedSteppedLevel = { pct -> viewModel.setSimulatedSteppedLevel(pct) },
+                            onTriggerQaScenario = { scenario -> viewModel.triggerQaScenario(scenario) },
+                            onRestoreSimulatedWifi = { viewModel.restoreSimulatedWifi() }
                         )
                     }
                 }
@@ -181,15 +176,16 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AquaTopBar(
     connectionState: ConnectionState,
+    watchdogState: WatchdogState,
     simulationMode: Boolean,
     onOpenSettings: () -> Unit
 ) {
     val (statusLabel, statusColor) = when {
-        simulationMode -> "SIMULATION MODE" to NeonGreen
-        connectionState == ConnectionState.CONNECTED -> "CONNECTED" to AccentBlue
+        watchdogState.isOffline -> "ESP32 OFFLINE · EDGE SAFETY" to ErrorRed
+        simulationMode -> "SIMULATOR · v13.0 FSM" to ElectricCyan
+        connectionState == ConnectionState.CONNECTED -> "LIVE ESP32 · v13.0" to NeonGreen
         connectionState == ConnectionState.CONNECTING -> "CONNECTING..." to WarningAmber
-        connectionState == ConnectionState.ERROR -> "CONNECTION ERROR" to ErrorRed
-        else -> "OFFLINE" to TextSecondary
+        else -> "OFFLINE" to ErrorRed
     }
 
     Row(
@@ -221,11 +217,12 @@ fun AquaTopBar(
                 text = statusLabel,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                color = statusColor
+                color = statusColor,
+                letterSpacing = 0.6.sp
             )
             Text(
-                text = "AQUAINTEL",
-                fontSize = 18.sp,
+                text = "AQUAINTEL v13.0",
+                fontSize = 17.sp,
                 fontWeight = FontWeight.Bold,
                 color = TextPrimary,
                 letterSpacing = 1.sp
@@ -263,8 +260,8 @@ fun AquaBottomBar(
         NavigationBarItem(
             selected = selectedTab == "DASHBOARD",
             onClick = { onTabSelected("DASHBOARD") },
-            icon = { Icon(Icons.Default.Dashboard, contentDescription = "Dashboard", modifier = Modifier.size(22.dp)) },
-            label = { Text("Dashboard", fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
+            icon = { Icon(Icons.Default.Dashboard, contentDescription = "SCADA Dashboard", modifier = Modifier.size(22.dp)) },
+            label = { Text("SCADA", fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
             colors = NavigationBarItemDefaults.colors(
                 selectedIconColor = AccentBlue,
                 selectedTextColor = AccentBlue,
@@ -278,7 +275,7 @@ fun AquaBottomBar(
         NavigationBarItem(
             selected = selectedTab == "ANALYTICS",
             onClick = { onTabSelected("ANALYTICS") },
-            icon = { Icon(Icons.Default.Analytics, contentDescription = "Analytics", modifier = Modifier.size(22.dp)) },
+            icon = { Icon(Icons.Default.Analytics, contentDescription = "Logs and Trends", modifier = Modifier.size(22.dp)) },
             label = { Text("Logs & Trends", fontSize = 13.sp, fontWeight = FontWeight.SemiBold) },
             colors = NavigationBarItemDefaults.colors(
                 selectedIconColor = AccentBlue,

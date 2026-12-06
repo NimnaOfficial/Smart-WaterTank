@@ -5,7 +5,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [TelemetrySnapshot::class, ActivityLog::class], version = 1, exportSchema = false)
+@Database(entities = [TelemetrySnapshot::class, ActivityLog::class], version = 2, exportSchema = false)
 abstract class AquaDatabase : RoomDatabase() {
     abstract fun aquaDao(): AquaDao
 

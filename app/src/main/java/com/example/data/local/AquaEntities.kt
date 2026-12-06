@@ -7,12 +7,17 @@ import androidx.room.PrimaryKey
 data class TelemetrySnapshot(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val timestamp: Long = System.currentTimeMillis(),
-    val waterLevelPct: Float = 0f,
+    val levelPercent: Int = 0,
     val flowRateLpm: Float = 0f,
     val totalLiters: Float = 0f,
     val pulses: Int = 0,
-    val leak: Boolean = false,
-    val pumpOn: Boolean = false
+    val fsmState: String = "STATE_IDLE",
+    val inValve: Boolean = false,
+    val outValve: Boolean = false,
+    val pumpOn: Boolean = false,
+    val alarm: Boolean = false,
+    val probeFault: Boolean = false,
+    val dryRunFault: Boolean = false
 )
 
 @Entity(tableName = "activity_logs")
@@ -20,5 +25,5 @@ data class ActivityLog(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val timestamp: Long = System.currentTimeMillis(),
     val message: String = "",
-    val type: String = "INFO"
+    val type: String = "INFO" // INFO, COMMAND, FSM, FAULT, WARNING
 )

@@ -20,14 +20,22 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class ConnectionState { CONNECTING, CONNECTED, DISCONNECTED, ERROR }
 
 class AquaWebSocketClient {
 
     private val TAG = "AquaWebSocket"
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .pingInterval(5, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
     private var webSocket: WebSocket? = null
+    private val requestSeq = AtomicInteger(1000)
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -36,88 +44,124 @@ class AquaWebSocketClient {
     val messages: Flow<String> = _messages.receiveAsFlow()
 
     private var reconnectJob: Job? = null
+    private var intentionalDisconnect = false
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private var reconnectAttempts = 0
-    private val MAX_RECONNECT_ATTEMPTS = 10
-    private val BASE_DELAY_MS = 3000L
+    private val MAX_RECONNECT_ATTEMPTS = 20
+    private val BASE_DELAY_MS = 2000L
 
-    fun connect(serverIp: String) {
+    fun connect(serverIp: String, serverPort: Int = 8765) {
         disconnect()
+        intentionalDisconnect = false
         _connectionState.value = ConnectionState.CONNECTING
         reconnectAttempts = 0
-
-        connectInternal(serverIp)
+        connectInternal(serverIp, serverPort)
     }
 
-    private fun connectInternal(serverIp: String) {
-        val url = "ws://$serverIp:8765"
+    private fun buildWebSocketUrl(serverIp: String, serverPort: Int): String {
+        val trimmed = serverIp.trim()
+        if (trimmed.startsWith("ws://") || trimmed.startsWith("wss://")) {
+            return trimmed
+        }
+        // If user already included host:port (non-IPv6), respect it; otherwise append configured port
+        val hasExplicitPort = trimmed.count { it == ':' } == 1
+        return if (hasExplicitPort) {
+            "ws://$trimmed"
+        } else {
+            "ws://$trimmed:${serverPort.coerceIn(1, 65535)}"
+        }
+    }
+
+    private fun connectInternal(serverIp: String, serverPort: Int) {
+        val url = buildWebSocketUrl(serverIp, serverPort)
         val request = try {
             Request.Builder().url(url).build()
         } catch (e: IllegalArgumentException) {
-            Log.e(TAG, "Invalid server IP format: $url")
+            Log.e(TAG, "Invalid WebSocket URL: $url")
             _connectionState.value = ConnectionState.ERROR
             return
         }
 
         try {
             webSocket = client.newWebSocket(request, object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
+                override fun onOpen(ws: WebSocket, response: Response) {
+                    if (this@AquaWebSocketClient.webSocket !== ws) return
                     Log.d(TAG, "WebSocket connected to $url")
                     _connectionState.value = ConnectionState.CONNECTED
                     reconnectAttempts = 0
                     reconnectJob?.cancel()
                 }
 
-                override fun onMessage(webSocket: WebSocket, text: String) {
+                override fun onMessage(ws: WebSocket, text: String) {
+                    if (this@AquaWebSocketClient.webSocket !== ws) return
                     scope.launch { _messages.send(text) }
                 }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    Log.e(TAG, "WebSocket error: ${t.message}")
+                override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                    if (this@AquaWebSocketClient.webSocket !== ws) return
+                    Log.w(TAG, "ESP32 unreachable at $url (${t.javaClass.simpleName}): ${t.message}")
                     _connectionState.value = ConnectionState.ERROR
-                    scheduleReconnect(serverIp)
-                }
-
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    Log.d(TAG, "WebSocket closing: $reason")
-                    try {
-                        webSocket.close(1000, null)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error closing WebSocket: ${e.message}")
+                    if (!intentionalDisconnect) {
+                        scheduleReconnect(serverIp, serverPort)
                     }
                 }
 
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                    if (this@AquaWebSocketClient.webSocket !== ws) return
+                    Log.d(TAG, "WebSocket closing: $reason")
+                    try {
+                        ws.close(1000, null)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error closing WebSocket: ${e.message}")
+                    }
+                }
+
+                override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                    if (this@AquaWebSocketClient.webSocket !== ws) return
                     Log.d(TAG, "WebSocket closed: $reason")
                     _connectionState.value = ConnectionState.DISCONNECTED
-                    scheduleReconnect(serverIp)
+                    if (!intentionalDisconnect) {
+                        scheduleReconnect(serverIp, serverPort)
+                    }
                 }
             })
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to create WebSocket connection: ${e.message}")
+            Log.e(TAG, "Failed to open WebSocket: ${e.message}")
             _connectionState.value = ConnectionState.ERROR
         }
     }
 
-    fun sendCommand(command: String) {
-        try {
+    /**
+     * Dispatches an idempotent AquaIntel IoT v13.0 SCADA command with unique requestId & timestamp.
+     * Returns the generated requestId if queued onto the socket, or null if not connected.
+     */
+    fun sendCommand(command: String): String? {
+        val nowMs = System.currentTimeMillis()
+        val requestId = "cmd-$nowMs-${requestSeq.incrementAndGet()}"
+        return try {
             val json = JSONObject().apply {
                 put("type", "command")
                 put("command", command)
+                put("requestId", requestId)
+                put("timestamp", nowMs)
             }
             val sent = webSocket?.send(json.toString()) ?: false
             if (!sent) {
-                Log.w(TAG, "Command not sent, WebSocket is disconnected: $command")
+                Log.w(TAG, "Command not sent (socket disconnected): $command")
+                null
             } else {
-                Log.d(TAG, "Sent command: $command")
+                Log.d(TAG, "Sent v13.0 command [$requestId]: $command")
+                requestId
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send command '$command': ${e.message}")
+            null
         }
     }
 
     fun disconnect() {
+        intentionalDisconnect = true
         reconnectJob?.cancel()
         try {
             webSocket?.close(1000, "Client disconnect")
@@ -128,9 +172,9 @@ class AquaWebSocketClient {
         _connectionState.value = ConnectionState.DISCONNECTED
     }
 
-    private fun scheduleReconnect(serverIp: String) {
+    private fun scheduleReconnect(serverIp: String, serverPort: Int) {
         if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            Log.w(TAG, "Max reconnect attempts ($MAX_RECONNECT_ATTEMPTS) reached. Giving up.")
+            Log.w(TAG, "Max reconnect attempts ($MAX_RECONNECT_ATTEMPTS) reached.")
             _connectionState.value = ConnectionState.ERROR
             return
         }
@@ -138,14 +182,16 @@ class AquaWebSocketClient {
         reconnectJob?.cancel()
         reconnectAttempts++
 
-        // Exponential backoff: 3s, 6s, 12s, 24s... capped at 60s
         val delayMs = (BASE_DELAY_MS * (1L shl (reconnectAttempts - 1).coerceAtMost(4)))
-            .coerceAtMost(60_000L)
+            .coerceAtMost(30_000L)
 
         reconnectJob = scope.launch {
             Log.d(TAG, "Reconnect attempt $reconnectAttempts/$MAX_RECONNECT_ATTEMPTS in ${delayMs}ms...")
             delay(delayMs)
-            connectInternal(serverIp)
+            if (!intentionalDisconnect) {
+                _connectionState.value = ConnectionState.CONNECTING
+                connectInternal(serverIp, serverPort)
+            }
         }
     }
 
