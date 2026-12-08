@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 A ground-up architectural evolution transitioning AquaIntel from a local ultrasonic robotics rig into an industrial-grade, edge-first IoT water management platform with Firebase Cloud Firestore, zero-trust Multi-UID security, anti-corrosion pulsed conductive sensing, and a consumer-friendly Simple/Pro Android interface.
 
+*Project Team: K. G. L. Sandanimne, DD Kandeepn, JHN Fernando, Arshad MLM (HNDSE26.1F, NIBM).*
+
 ### Added
 
 - **Triple-Transport Architecture (`AquaTransport`):**

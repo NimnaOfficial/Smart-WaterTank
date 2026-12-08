@@ -72,3 +72,14 @@ When changing UI flows or safety states, also walk through the affected scenario
 - For bugs, use the [Bug Report template](.github/ISSUE_TEMPLATE/bug_report.md) and include transport mode, active FSM state, and sanitized logs.
 - For new ideas, use the [Feature Request template](.github/ISSUE_TEMPLATE/feature_request.md).
 - For security vulnerabilities or unsafe hardware behavior, follow [`SECURITY.md`](SECURITY.md) instead of opening a public issue.
+
+---
+
+## 6. Project Contributors
+
+AquaIntel IoT v13.0 was developed as part of the **HNDSE26.1F (NIBM)** engineering project by:
+
+- **K. G. L. Sandanimne** (Lead Author)
+- **DD Kandeepn** (Contributor)
+- **JHN Fernando** (Contributor)
+- **Arshad MLM** (Contributor)

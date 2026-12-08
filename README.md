@@ -13,6 +13,7 @@
 
 > **Academic Engineering Capstone — HND in Software Engineering (HNDSE26.1F), National Institute of Business Management (NIBM)**
 > Author: **K. G. L. Sandanimne** ([@NimnaOfficial](https://github.com/NimnaOfficial)) · Repository: [NimnaOfficial/AquaIntel-IoT](https://github.com/NimnaOfficial/AquaIntel-IoT)
+> Contributors: **DD Kandeepn**, **JHN Fernando**, **Arshad MLM**
 
 ---
 
@@ -270,6 +271,7 @@ AquaIntel-IoT/
 ## Academic Attribution & License
 
 - **Author:** K. G. L. Sandanimne ([@NimnaOfficial](https://github.com/NimnaOfficial))
+- **Contributors:** DD Kandeepn, JHN Fernando, Arshad MLM
 - **Programme & Institution:** Higher National Diploma in Software Engineering (**HNDSE26.1F**), **National Institute of Business Management (NIBM)**
 - **License:** Distributed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) for the full text.
 
