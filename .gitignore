@@ -1,20 +1,61 @@
-*.iml
-.gradle
-.kotlin
+# ==============================================================================
+# AquaIntel IoT v13.0 — .gitignore (Android + Kotlin + Firebase + IDE)
+# ==============================================================================
+
+# Gradle & Build Outputs
+.gradle/
+.kotlin/
+/build/
+app/build/
+**/build/
+.externalNativeBuild/
+.cxx/
+/captures/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Local Configuration & Secrets (NEVER commit real credentials)
 /local.properties
+local.properties
+.env
+.env.local
+.env.*.local
+keystore.properties
+
+# Keystores & Private Certificates
+# Note: debug.keystore is generated automatically; never commit release keystores.
+*.jks
+*.keystore
+*.p12
+*.pem
+debug.keystore
+
+# Firebase Local Emulator & Node Test Artifacts
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+node_modules/
+
+# Android Studio / IntelliJ IDEA / Editors
+*.iml
 /.idea/caches
 /.idea/libraries
 /.idea/modules.xml
 /.idea/workspace.xml
 /.idea/navEditor.xml
 /.idea/assetWizardSettings.xml
-.DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
-.env
-debug.keystore
-*-debug.log
+/.idea/deploymentTargetDropDown.xml
+/.idea/render.experimental.xml
+.vscode/
+.fleet/
+*.swp
+*.swo
 
+# Logs & OS Artifacts
+*-debug.log
+*.log
+.DS_Store
+Thumbs.db
