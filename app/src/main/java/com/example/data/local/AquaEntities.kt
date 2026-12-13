@@ -33,3 +33,25 @@ data class ActivityLog(
     val message: String,
     val type: String // INFO, COMMAND, FSM, WARNING, FAULT
 )
+
+/**
+ * Persisted Notification Center inbox item (Room DB v4).
+ * Category values: CRITICAL | WATER_CYCLES | SYSTEM_SYNC | SMART_ADVISOR
+ * Target tab values: DASHBOARD | CONTROLS | ANALYTICS | SETTINGS
+ */
+@Immutable
+@Entity(tableName = "notifications")
+data class NotificationEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val title: String,
+    val body: String,
+    val category: String,
+    val severity: String,
+    val telemetrySnapshot: String = "",
+    val faultCode: String = "NONE",
+    val targetTab: String = "DASHBOARD",
+    val isRead: Boolean = false,
+    val isAcknowledged: Boolean = false,
+    val isActiveCritical: Boolean = false,
+    val timestamp: Long = System.currentTimeMillis()
+)

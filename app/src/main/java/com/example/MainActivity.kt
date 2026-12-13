@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -7,6 +8,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -37,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -48,10 +55,15 @@ import com.example.auth.attemptAutoSignIn
 import com.example.auth.onGoogleSignInClicked
 import com.example.auth.signOutSafely
 import com.example.data.models.SmartQuickAction
+import com.example.notifications.AquaNotificationBus
+import com.example.notifications.NotificationInlineAction
+import com.example.notifications.NotificationTargetTab
+import com.example.ui.components.FloatingNotificationPill
 import com.example.ui.components.VirtualLedHeader
 import com.example.ui.screens.AnalyticsLogsScreen
 import com.example.ui.screens.ControlsScreen
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.NotificationCenterScreen
 import com.example.ui.screens.SettingsCalibrationScreen
 import com.example.ui.theme.AquaIntelTheme
 import com.example.ui.theme.GlassBorder
@@ -61,19 +73,58 @@ import com.example.ui.theme.OledCanvas
 import com.example.ui.theme.ProPurple
 import com.example.ui.theme.TextSecondary
 import com.example.viewmodel.AquaIntelViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 
 private const val TAB_DASHBOARD = "DASHBOARD"
 private const val TAB_CONTROLS = "CONTROLS"
 private const val TAB_ANALYTICS = "ANALYTICS"
 private const val TAB_SETTINGS = "SETTINGS"
 
+private data class NotificationDeepLink(
+    val targetTab: String,
+    val faultCode: String?,
+    val token: Long = System.nanoTime()
+)
+
 class MainActivity : ComponentActivity() {
 
     private val viewModel: AquaIntelViewModel by viewModels()
+    private val pendingDeepLink = MutableStateFlow<NotificationDeepLink?>(null)
+
+    override fun onStart() {
+        super.onStart()
+        AquaNotificationBus.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        AquaNotificationBus.setAppForeground(false)
+        super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        parseDeepLinkIntent(intent)
+    }
+
+    private fun parseDeepLinkIntent(intent: Intent?) {
+        val rawTab = intent?.getStringExtra(AquaNotificationBus.EXTRA_TARGET_TAB)
+        if (!rawTab.isNullOrBlank()) {
+            val resolvedTab = NotificationTargetTab.fromWire(rawTab).route
+            val fault = intent.getStringExtra(AquaNotificationBus.EXTRA_HIGHLIGHT_FAULT)
+            pendingDeepLink.value = NotificationDeepLink(
+                targetTab = resolvedTab,
+                faultCode = fault
+            )
+            intent.removeExtra(AquaNotificationBus.EXTRA_TARGET_TAB)
+            intent.removeExtra(AquaNotificationBus.EXTRA_HIGHLIGHT_FAULT)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        parseDeepLinkIntent(intent)
 
         setContent {
             AquaIntelTheme {
@@ -85,6 +136,11 @@ class MainActivity : ComponentActivity() {
                 val uiState by viewModel.dashboardUiState.collectAsStateWithLifecycle()
                 val snapshots by viewModel.recentSnapshots.collectAsStateWithLifecycle(initialValue = emptyList())
                 val activityLogs by viewModel.activityLogs.collectAsStateWithLifecycle(initialValue = emptyList())
+                val notifications by viewModel.notifications.collectAsStateWithLifecycle(initialValue = emptyList())
+                val unreadNotificationCount by viewModel.unreadNotificationCount.collectAsStateWithLifecycle(initialValue = 0)
+                val floatingBanner by viewModel.floatingBanner.collectAsStateWithLifecycle()
+                val highlightedFaultCode by viewModel.highlightFaultCode.collectAsStateWithLifecycle()
+                val deepLink by pendingDeepLink.collectAsStateWithLifecycle()
 
                 // Silent CredentialManager restore on startup
                 LaunchedEffect(Unit) {
@@ -115,6 +171,12 @@ class MainActivity : ComponentActivity() {
                 val onUpdateAuxLabel = remember(viewModel) { viewModel::updateAuxRelayLabel }
                 val onUpdateAlarmPrefs = remember(viewModel) { viewModel::updateAlarmPreferences }
                 val onUpdateAutoFailover = remember(viewModel) { viewModel::updateAutoFailover }
+                val onUpdateNotificationPrefs = remember(viewModel) { viewModel::updateNotificationPreferences }
+                val onToggleAlwaysOnMonitor = remember(viewModel) { viewModel::toggleAlwaysOnMonitor }
+                val onSimCriticalDryRunNotif = remember(viewModel) { viewModel::simulateCriticalDryRunNotification }
+                val onSimLiveFillProgress = remember(viewModel) { viewModel::simulateLiveFillProgressSequence }
+                val onSimFailoverPill = remember(viewModel) { viewModel::simulateFailoverPillNotification }
+                val onSimSmartLeakAdvisor = remember(viewModel) { viewModel::simulateSmartLeakAdvisorNotification }
                 val onTriggerBenchScenario = remember(viewModel) { viewModel::triggerBenchScenario }
                 val onClearLogs = remember(viewModel) { viewModel::clearActivityLogs }
 
@@ -164,9 +226,20 @@ class MainActivity : ComponentActivity() {
                 }
 
                 var selectedTab by remember { mutableStateOf(TAB_DASHBOARD) }
+                var isNotificationCenterOpen by remember { mutableStateOf(false) }
 
-                BackHandler(enabled = selectedTab != TAB_DASHBOARD) {
+                // Apply deep links coming from Android Notification Shade / FCM clicks
+                LaunchedEffect(deepLink?.token) {
+                    val link = deepLink ?: return@LaunchedEffect
+                    isNotificationCenterOpen = false
+                    selectedTab = link.targetTab
+                    viewModel.setHighlightedFault(link.faultCode)
+                    pendingDeepLink.value = null
+                }
+
+                BackHandler(enabled = !isNotificationCenterOpen && selectedTab != TAB_DASHBOARD) {
                     selectedTab = TAB_DASHBOARD
+                    viewModel.setHighlightedFault(null)
                 }
 
                 LaunchedEffect(Unit) {
@@ -175,84 +248,161 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                Scaffold(
-                    modifier = Modifier.fillMaxSize(),
-                    containerColor = OledCanvas,
-                    snackbarHost = { SnackbarHost(snackbarHostState) },
-                    topBar = {
-                        VirtualLedHeader(
-                            virtualLeds = uiState.virtualLeds,
-                            metrics = uiState.systemMetrics,
-                            rssiDbm = uiState.telemetry.system.rssiDbm,
-                            watchdog = uiState.watchdog,
-                            activeFault = uiState.activeFault,
-                            isCriticalAlarmActive = uiState.isCriticalAlarmActive,
-                            isAlarmMuted = uiState.isAlarmMuted,
-                            isProMode = uiState.isProMode,
-                            onToggleProMode = onToggleProMode,
-                            onMuteAlarm = onMuteAlarm,
-                            onResetFault = onResetFault,
-                            onReconnect = onReconnect
-                        )
-                    },
-                    bottomBar = {
-                        AquaBottomBar(
-                            selectedTab = selectedTab,
-                            isProMode = uiState.isProMode,
-                            onTabSelected = { selectedTab = it }
-                        )
-                    }
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding)
-                    ) {
-                        when (selectedTab) {
-                            TAB_DASHBOARD -> DashboardScreen(
-                                uiState = uiState,
-                                activityLogs = activityLogs,
-                                onSetMode = onSetMode,
-                                onStartFill = onStartFill,
-                                onEmergencyStop = onEmergencyStop,
-                                onSmartAction = onSmartAction,
-                                onOpenControls = { selectedTab = TAB_CONTROLS },
-                                onOpenCalibration = { selectedTab = TAB_SETTINGS }
-                            )
-
-                            TAB_CONTROLS -> ControlsScreen(
-                                uiState = uiState,
-                                onSetMode = onSetMode,
-                                onToggleRelay = onToggleRelay,
-                                onEmergencyStop = onEmergencyStop,
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+                        modifier = Modifier.fillMaxSize(),
+                        containerColor = OledCanvas,
+                        snackbarHost = { SnackbarHost(snackbarHostState) },
+                        topBar = {
+                            VirtualLedHeader(
+                                virtualLeds = uiState.virtualLeds,
+                                metrics = uiState.systemMetrics,
+                                rssiDbm = uiState.telemetry.system.rssiDbm,
+                                watchdog = uiState.watchdog,
+                                activeFault = uiState.activeFault,
+                                isCriticalAlarmActive = uiState.isCriticalAlarmActive,
+                                isAlarmMuted = uiState.isAlarmMuted,
+                                isProMode = uiState.isProMode,
+                                unreadNotificationCount = unreadNotificationCount,
+                                onOpenNotifications = { isNotificationCenterOpen = true },
+                                onToggleProMode = onToggleProMode,
+                                onMuteAlarm = onMuteAlarm,
                                 onResetFault = onResetFault,
-                                onUpdateAuxLabel = onUpdateAuxLabel
+                                onReconnect = onReconnect
                             )
-
-                            TAB_ANALYTICS -> AnalyticsLogsScreen(
-                                uiState = uiState,
-                                snapshots = snapshots,
-                                activityLogs = activityLogs,
-                                onClearLogs = onClearLogs
-                            )
-
-                            TAB_SETTINGS -> SettingsCalibrationScreen(
-                                uiState = uiState,
-                                onSaveCalibration = onSaveCalibration,
-                                onSelectTransportMode = onSelectTransportMode,
-                                onSaveDeviceId = onSaveDeviceId,
-                                onSaveEsp32AuthUid = onSaveEsp32AuthUid,
-                                onRunCloudLoopback = onRunCloudLoopback,
-                                onGoogleSignIn = onGoogleSignIn,
-                                onGoogleSignOut = onGoogleSignOut,
-                                onSaveServerEndpoint = onSaveEndpoint,
-                                onUpdateAuxLabel = onUpdateAuxLabel,
-                                onUpdateAlarmPrefs = onUpdateAlarmPrefs,
-                                onUpdateAutoFailover = onUpdateAutoFailover,
-                                onTriggerBenchScenario = onTriggerBenchScenario
+                        },
+                        bottomBar = {
+                            AquaBottomBar(
+                                selectedTab = selectedTab,
+                                isProMode = uiState.isProMode,
+                                onTabSelected = {
+                                    selectedTab = it
+                                    if (it != TAB_CONTROLS) {
+                                        viewModel.setHighlightedFault(null)
+                                    }
+                                }
                             )
                         }
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                        ) {
+                            when (selectedTab) {
+                                TAB_DASHBOARD -> DashboardScreen(
+                                    uiState = uiState,
+                                    activityLogs = activityLogs,
+                                    onSetMode = onSetMode,
+                                    onStartFill = onStartFill,
+                                    onEmergencyStop = onEmergencyStop,
+                                    onSmartAction = onSmartAction,
+                                    onOpenControls = { selectedTab = TAB_CONTROLS },
+                                    onOpenCalibration = { selectedTab = TAB_SETTINGS }
+                                )
+
+                                TAB_CONTROLS -> ControlsScreen(
+                                    uiState = uiState,
+                                    highlightedFaultCode = highlightedFaultCode,
+                                    onSetMode = onSetMode,
+                                    onToggleRelay = onToggleRelay,
+                                    onEmergencyStop = onEmergencyStop,
+                                    onResetFault = onResetFault,
+                                    onUpdateAuxLabel = onUpdateAuxLabel
+                                )
+
+                                TAB_ANALYTICS -> AnalyticsLogsScreen(
+                                    uiState = uiState,
+                                    snapshots = snapshots,
+                                    activityLogs = activityLogs,
+                                    onClearLogs = onClearLogs
+                                )
+
+                                TAB_SETTINGS -> SettingsCalibrationScreen(
+                                    uiState = uiState,
+                                    onSaveCalibration = onSaveCalibration,
+                                    onSelectTransportMode = onSelectTransportMode,
+                                    onSaveDeviceId = onSaveDeviceId,
+                                    onSaveEsp32AuthUid = onSaveEsp32AuthUid,
+                                    onRunCloudLoopback = onRunCloudLoopback,
+                                    onGoogleSignIn = onGoogleSignIn,
+                                    onGoogleSignOut = onGoogleSignOut,
+                                    onSaveServerEndpoint = onSaveEndpoint,
+                                    onUpdateAuxLabel = onUpdateAuxLabel,
+                                    onUpdateAlarmPrefs = onUpdateAlarmPrefs,
+                                    onUpdateAutoFailover = onUpdateAutoFailover,
+                                    onUpdateNotificationPrefs = onUpdateNotificationPrefs,
+                                    onToggleAlwaysOnMonitor = onToggleAlwaysOnMonitor,
+                                    onSimCriticalDryRunNotif = onSimCriticalDryRunNotif,
+                                    onSimLiveFillProgress = onSimLiveFillProgress,
+                                    onSimFailoverPill = onSimFailoverPill,
+                                    onSimSmartLeakAdvisor = onSimSmartLeakAdvisor,
+                                    onTriggerBenchScenario = onTriggerBenchScenario
+                                )
+                            }
+                        }
                     }
+
+                    // Full-Screen Notification Center Overlay (with native BackHandler inside)
+                    AnimatedVisibility(
+                        visible = isNotificationCenterOpen,
+                        enter = slideInVertically(initialOffsetY = { it / 6 }) + fadeIn(),
+                        exit = slideOutVertically(targetOffsetY = { it / 6 }) + fadeOut()
+                    ) {
+                        NotificationCenterScreen(
+                            notifications = notifications,
+                            unreadCount = unreadNotificationCount,
+                            onClose = { isNotificationCenterOpen = false },
+                            onOpenNotification = { entity ->
+                                viewModel.markNotificationRead(entity.id)
+                                isNotificationCenterOpen = false
+                                selectedTab = NotificationTargetTab.fromWire(entity.targetTab).route
+                                viewModel.setHighlightedFault(entity.faultCode)
+                            },
+                            onMarkRead = viewModel::markNotificationRead,
+                            onMarkAllRead = viewModel::markAllNotificationsRead,
+                            onDeleteNotification = viewModel::deleteNotification,
+                            onRestoreNotification = viewModel::restoreNotification,
+                            onClearRead = viewModel::clearReadNotifications
+                        )
+                    }
+
+                    // Dynamic-Island-inspired Floating Obsidian Glass Notification Pill
+                    FloatingNotificationPill(
+                        banner = floatingBanner,
+                        onTapBanner = { banner ->
+                            viewModel.markNotificationRead(banner.id)
+                            viewModel.dismissFloatingBanner()
+                            isNotificationCenterOpen = false
+                            selectedTab = banner.targetTab.route
+                            viewModel.setHighlightedFault(banner.faultCode)
+                        },
+                        onInlineAction = { banner ->
+                            viewModel.markNotificationRead(banner.id)
+                            when (banner.inlineAction) {
+                                NotificationInlineAction.STOP_PUMP -> {
+                                    viewModel.triggerEmergencyStop()
+                                    viewModel.dismissFloatingBanner()
+                                }
+                                NotificationInlineAction.MUTE_ALARM -> {
+                                    viewModel.muteAlarm()
+                                    viewModel.dismissFloatingBanner()
+                                }
+                                NotificationInlineAction.RESET_FAULT -> {
+                                    viewModel.resetFaultLockout()
+                                    viewModel.dismissFloatingBanner()
+                                }
+                                NotificationInlineAction.VIEW -> {
+                                    viewModel.dismissFloatingBanner()
+                                    isNotificationCenterOpen = false
+                                    selectedTab = banner.targetTab.route
+                                    viewModel.setHighlightedFault(banner.faultCode)
+                                }
+                            }
+                        },
+                        onDismiss = viewModel::dismissFloatingBanner,
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    )
                 }
             }
         }

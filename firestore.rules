@@ -189,6 +189,13 @@ service cloud.firestore {
              isValidServerTimestamp(data.createdAt);
     }
 
+    function isValidFcmToken(data) {
+      return data.token is string && data.token.size() >= 20 && data.token.size() <= 512 &&
+             data.platform is string && data.platform in ['android', 'ios', 'web'] &&
+             isValidId(data.deviceId) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
     // --- 1. Parent Device Registry: /devices/{deviceId} ---
     match /devices/{deviceId} {
       allow get: if isSignedIn() &&
@@ -380,6 +387,31 @@ service cloud.firestore {
 
         allow update, delete: if false;
       }
+    }
+
+    // --- 6. Owner-Scoped FCM Push Tokens: /users/{userId}/fcmTokens/{tokenId} ---
+    match /users/{userId}/fcmTokens/{tokenId} {
+      allow get, list: if isSignedIn() &&
+                          request.auth.uid == userId &&
+                          isValidId(tokenId);
+
+      allow create: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(tokenId) &&
+                       isValidFcmToken(incoming()) &&
+                       incoming().keys().hasAll(['token', 'platform', 'deviceId', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['token', 'platform', 'deviceId', 'updatedAt']);
+
+      allow update: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(tokenId) &&
+                       isValidFcmToken(incoming()) &&
+                       incoming().keys().hasOnly(['token', 'platform', 'deviceId', 'updatedAt']) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['token', 'platform', 'deviceId', 'updatedAt']);
+
+      allow delete: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(tokenId);
     }
   }
 }

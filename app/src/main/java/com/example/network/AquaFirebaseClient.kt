@@ -502,6 +502,108 @@ class AquaFirebaseClient(
         }
     }
 
+    /**
+     * Persists this Android installation's FCM push token under the signed-in user's
+     * owner-scoped Firestore path: users/{uid}/fcmTokens/{installId}.
+     */
+    suspend fun syncFcmToken(
+        installId: String,
+        token: String,
+        deviceId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanToken = token.trim()
+        val cleanInstallId = installId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").take(64).ifEmpty { "android_default" }
+        val cleanDeviceId = sanitizeDeviceId(deviceId)
+        if (cleanToken.length < 20 || cleanToken.length > 512) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid FCM token length"))
+        }
+        val uid = currentUserIdOrNull()
+            ?: return@withContext Result.failure(IllegalStateException("Unauthenticated: skipping FCM token sync"))
+        val path = "users/$uid/fcmTokens/$cleanInstallId"
+        try {
+            val payload = mapOf(
+                "token" to cleanToken,
+                "platform" to "android",
+                "deviceId" to cleanDeviceId,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection(COLLECTION_USERS)
+                .document(uid)
+                .collection(SUBCOLLECTION_FCM_TOKENS)
+                .document(cleanInstallId)
+                .set(payload)
+                .await()
+            Log.d(TAG, "Synced FCM token -> $path")
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteFcmToken(installId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanInstallId = installId.trim().replace(Regex("[^a-zA-Z0-9_-]"), "").take(64)
+        if (cleanInstallId.isEmpty()) return@withContext Result.success(Unit)
+        val uid = currentUserIdOrNull() ?: return@withContext Result.success(Unit)
+        val path = "users/$uid/fcmTokens/$cleanInstallId"
+        try {
+            db.collection(COLLECTION_USERS)
+                .document(uid)
+                .collection(SUBCOLLECTION_FCM_TOKENS)
+                .document(cleanInstallId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Dispatches a command directly to Firestore from a BroadcastReceiver (e.g., lockscreen
+     * EMERGENCY STOP or RESET FAULT) without requiring an active listener session.
+     */
+    suspend fun sendBackgroundCommandPayload(
+        deviceId: String,
+        payload: ScadaCommandPayload
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanDeviceId = sanitizeDeviceId(deviceId)
+        val uid = currentUserIdOrNull() ?: return@withContext false
+        val path = "devices/$cleanDeviceId/live/command"
+        val docMap = mapOf(
+            "cmdId" to payload.cmdId.take(96),
+            "mode" to if (payload.mode == SystemMode.MANUAL) "MANUAL" else "AUTO",
+            "relays" to payload.relays.toFirestoreMap(),
+            "emergencyStop" to payload.emergencyStop,
+            "resetFault" to payload.resetFault,
+            "calibration" to payload.calibration.toFirestoreMap(),
+            "status" to "PENDING",
+            "issuedBy" to uid,
+            "createdAt" to FieldValue.serverTimestamp(),
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        try {
+            db.collection(COLLECTION_DEVICES)
+                .document(cleanDeviceId)
+                .collection(SUBCOLLECTION_LIVE)
+                .document(DOC_COMMAND)
+                .set(docMap)
+                .await()
+            Log.d(TAG, "Background lockscreen command queued [${payload.cmdId}] -> $path")
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            false
+        }
+    }
+
     private fun parseTelemetryDocument(data: Map<String, Any>): TelemetryData {
         val relaysMap = data["relays"] as? Map<*, *>
         val relays = RelayStates(
@@ -591,8 +693,10 @@ class AquaFirebaseClient(
     companion object {
         private const val TAG = "AquaFirebaseClient"
         private const val COLLECTION_DEVICES = "devices"
+        private const val COLLECTION_USERS = "users"
         private const val SUBCOLLECTION_LIVE = "live"
         private const val SUBCOLLECTION_EVENTS = "events"
+        private const val SUBCOLLECTION_FCM_TOKENS = "fcmTokens"
         private const val DOC_TELEMETRY = "telemetry"
         private const val DOC_COMMAND = "command"
         private const val DOC_CALIBRATION = "calibration"

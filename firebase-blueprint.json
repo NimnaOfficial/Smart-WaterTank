@@ -222,6 +222,31 @@
         "authorizedUids",
         "createdAt"
       ]
+    },
+    "UserFcmToken": {
+      "title": "UserFcmToken",
+      "description": "Per-user Android device FCM registration token for high-priority background SCADA push alerts.",
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string",
+          "description": "Firebase Cloud Messaging device token (20-512 chars)."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["android", "ios", "web"]
+        },
+        "deviceId": {
+          "type": "string",
+          "description": "Active AquaIntel ESP32 device ID associated with this notification subscription."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["token", "platform", "deviceId", "updatedAt"]
     }
   },
   "firestore": {
@@ -244,6 +269,10 @@
     "/devices/{deviceId}/events/{eventId}": {
       "schema": { "$ref": "#/entities/CriticalSafetyEvent" },
       "description": "Immutable cloud audit trail for critical safety faults and master actions."
+    },
+    "/users/{uid}/fcmTokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/UserFcmToken" },
+      "description": "Owner-scoped FCM push notification tokens for real-time background alerts."
     }
   }
 }

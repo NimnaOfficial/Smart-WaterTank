@@ -6,6 +6,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
@@ -33,6 +37,7 @@ import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -85,6 +90,8 @@ fun VirtualLedHeader(
     isCriticalAlarmActive: Boolean,
     isAlarmMuted: Boolean,
     isProMode: Boolean,
+    unreadNotificationCount: Int = 0,
+    onOpenNotifications: () -> Unit = {},
     onToggleProMode: (Boolean) -> Unit,
     onMuteAlarm: () -> Unit,
     onResetFault: () -> Unit,
@@ -144,6 +151,14 @@ fun VirtualLedHeader(
                     color = TextMuted
                 )
             }
+
+            NotificationBellButton(
+                unreadCount = unreadNotificationCount,
+                hasCriticalFault = activeFault.active || watchdog.isOffline,
+                onClick = onOpenNotifications
+            )
+
+            Spacer(modifier = Modifier.width(6.dp))
 
             SimpleProSwitcher(
                 isProMode = isProMode,
@@ -417,6 +432,73 @@ private fun SimpleProSwitcher(
                 fontWeight = if (isProMode) FontWeight.Bold else FontWeight.Medium,
                 color = if (isProMode) ProPurple else TextSecondary
             )
+        }
+    }
+}
+
+@Composable
+private fun NotificationBellButton(
+    unreadCount: Int,
+    hasCriticalFault: Boolean,
+    onClick: () -> Unit
+) {
+    val badgeColor = if (hasCriticalFault) BloodRed else LuminousCyan
+    Box(contentAlignment = Alignment.Center) {
+        IconButton(
+            onClick = onClick,
+            modifier = Modifier
+                .size(48.dp)
+                .testTag("open_notifications_button")
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(ObsidianGlass)
+                    .border(
+                        width = 1.dp,
+                        color = if (unreadCount > 0) badgeColor.copy(alpha = 0.55f) else GlassBorder,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Notifications,
+                    contentDescription = if (unreadCount > 0) {
+                        "Open Notification Center ($unreadCount unread)"
+                    } else {
+                        "Open Notification Center"
+                    },
+                    tint = if (unreadCount > 0) badgeColor else TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        androidx.compose.animation.AnimatedVisibility(
+            visible = unreadCount > 0,
+            enter = scaleIn(tween(180)) + fadeIn(tween(180)),
+            exit = scaleOut(tween(150)) + fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .offset(x = (-4).dp, y = 4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(badgeColor)
+                    .border(1.5.dp, OledCanvas, CircleShape)
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                    .testTag("notification_unread_badge"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (unreadCount > 99) "99+" else unreadCount.toString(),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (hasCriticalFault) Color.White else OledCanvas
+                )
+            }
         }
     }
 }

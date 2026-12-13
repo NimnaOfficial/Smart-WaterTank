@@ -11,6 +11,7 @@ import com.example.auth.authStateFlow
 import com.example.auth.toCloudAuthUser
 import com.example.data.local.ActivityLog
 import com.example.data.local.AquaDatabase
+import com.example.data.local.NotificationEntity
 import com.example.data.local.TelemetrySnapshot
 import com.example.data.models.ActiveLinkSource
 import com.example.data.models.BenchScenario
@@ -36,14 +37,29 @@ import com.example.data.models.VirtualLedStatus
 import com.example.data.models.WatchdogState
 import com.example.data.preferences.AppConfig
 import com.example.data.preferences.AppPreferencesRepository
+import com.example.data.preferences.NotificationPreferences
 import com.example.network.AquaFirebaseClient
 import com.example.network.AquaWebSocketClient
 import com.example.network.ConnectionState
 import com.example.network.TelemetryJsonParser
 import com.example.network.TransportEvent
+import com.example.notifications.AquaNotificationBus
+import com.example.notifications.AquaNotificationManager
+import com.example.notifications.AquaScadaMonitorService
+import com.example.notifications.FloatingNotificationBanner
+import com.example.notifications.LiveActivityDecision
+import com.example.notifications.LiveActivityState
+import com.example.notifications.NotificationCategory
+import com.example.notifications.NotificationEvent
+import com.example.notifications.NotificationInlineAction
+import com.example.notifications.NotificationIntelligenceEngine
+import com.example.notifications.NotificationSeverity
+import com.example.notifications.NotificationTargetTab
+import com.example.notifications.ShadeActionType
 import com.example.util.AlarmEngine
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -62,6 +78,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Calendar
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sin
@@ -96,8 +113,11 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     private val prefsRepo = AppPreferencesRepository(application)
     private val db = AquaDatabase.getDatabase(application)
     private val dao = db.aquaDao()
+    private val notificationDao = db.notificationDao()
     private val wsClient = AquaWebSocketClient()
     private val alarmEngine = AlarmEngine(application)
+    private val notificationManager = AquaNotificationManager(application)
+    private val notificationEngine = NotificationIntelligenceEngine()
     private val firebaseClient: AquaFirebaseClient? = runCatching {
         AquaFirebaseClient(application)
     }.onFailure {
@@ -115,11 +135,18 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     private val _activeMacroStatus = MutableStateFlow<String?>(null)
     private val _pendingControl = MutableStateFlow<PendingControlKey?>(null)
     private val _isAlarmMuted = MutableStateFlow(false)
+    private val _floatingBanner = MutableStateFlow<FloatingNotificationBanner?>(null)
+    val floatingBanner: StateFlow<FloatingNotificationBanner?> = _floatingBanner.asStateFlow()
+    private val _highlightFaultCode = MutableStateFlow<String?>(null)
+    val highlightFaultCode: StateFlow<String?> = _highlightFaultCode.asStateFlow()
 
     private var pendingCommandPayload: ScadaCommandPayload? = null
     private var pendingSentElapsedMs: Long = 0L
     private var commandTimeoutJob: Job? = null
     private var activeMacroJob: Job? = null
+    private var floatingDismissJob: Job? = null
+    private var liveFillSimJob: Job? = null
+    private var lastFcmSyncedKey: String = ""
 
     private var lastAlarmSignature: String = ""
     private var hasReceivedAnyLivePacket: Boolean = false
@@ -150,6 +177,8 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
     val recentSnapshots = dao.getRecentSnapshots()
     val activityLogs = dao.getRecentLogs()
+    val notifications = notificationDao.observeAll()
+    val unreadNotificationCount = notificationDao.observeUnreadCount()
 
     @Suppress("UNCHECKED_CAST")
     val dashboardUiState: StateFlow<DashboardUiState> = combine(
@@ -270,12 +299,41 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
+        // 2b. Listen for Lockscreen / Notification Shade Quick Actions
+        viewModelScope.launch {
+            AquaNotificationBus.shadeActions.collect { action ->
+                when (action) {
+                    ShadeActionType.EMERGENCY_STOP, ShadeActionType.STOP_FILL -> triggerEmergencyStop()
+                    ShadeActionType.MUTE_ALARM -> muteAlarm()
+                    ShadeActionType.RESET_FAULT -> resetFaultLockout()
+                }
+            }
+        }
+
         // 3. Coordinate Transport Lifecycle (Firebase Cloud + Auto-Failover | Local LAN | Bench Simulator)
         viewModelScope.launch {
             combine(prefsRepo.appConfig, _authUser) { config, user -> config to user }
                 .collect { (config, user) ->
                     val prevConfig = _appConfig.value
                     _appConfig.value = config
+
+                    // Sync FCM token to users/{uid}/fcmTokens/{installId} whenever user signs in or deviceId changes
+                    if (user.isSignedIn) {
+                        val fcmKey = "${user.uid}|${config.deviceId}"
+                        if (fcmKey != lastFcmSyncedKey) {
+                            lastFcmSyncedKey = fcmKey
+                            syncCurrentFcmToken(config.deviceId)
+                        }
+                    } else {
+                        lastFcmSyncedKey = ""
+                    }
+
+                    // Keep opt-in background monitor service synchronized with Settings preference
+                    if (config.notifications.alwaysOnMonitorEnabled && !prevConfig.notifications.alwaysOnMonitorEnabled) {
+                        AquaScadaMonitorService.start(getApplication())
+                    } else if (!config.notifications.alwaysOnMonitorEnabled && prevConfig.notifications.alwaysOnMonitorEnabled) {
+                        AquaScadaMonitorService.stop(getApplication())
+                    }
 
                     when (config.transportMode) {
                         TransportMode.SIMULATOR -> {
@@ -478,6 +536,15 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                         _telemetry.value = cur.copy(dryRunElapsedSec = nextDrySec)
                     }
                 }
+
+                // Evaluate offline watchdog transitions through NotificationIntelligenceEngine
+                if (hasReceivedAnyLivePacket && _watchdogState.value.isOffline) {
+                    evaluateNotificationsForTelemetry(
+                        telemetry = _telemetry.value,
+                        watchdog = _watchdogState.value,
+                        activeLink = _systemMetrics.value.activeLink
+                    )
+                }
             }
         }
     }
@@ -568,6 +635,12 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         persistSnapshotThrottled(enriched, now)
+
+        evaluateNotificationsForTelemetry(
+            telemetry = enriched,
+            watchdog = _watchdogState.value,
+            activeLink = source
+        )
     }
 
     private fun handleCloudCommandStatus(statusEvent: TransportEvent.CloudCommandStatus) {
@@ -669,6 +742,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             bypassPendingLock = true
         )
         mirrorCriticalEvent("RESET_FAULT", "Operator acknowledged and reset active fault lockout", current)
+        acknowledgeCriticalAlerts()
     }
 
     fun saveCalibration(calibration: TankCalibration) {
@@ -692,6 +766,20 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                 "CALIBRATION_UPDATE",
                 "Tank calibration synced (${safe.tankHeightCm.toInt()}cm / ${safe.tankCapacityLiters.toInt()}L)",
                 _telemetry.value
+            )
+            val calSummary = "H=${safe.tankHeightCm.toInt()}cm • Blind=${safe.blindSpotCm.toInt()}cm • ${safe.tankCapacityLiters.toInt()}L (${safe.autoFillStartPct.toInt()}%–${safe.autoFillStopPct.toInt()}%)"
+            dispatchExplicitNotification(
+                NotificationEvent(
+                    dedupKey = "SYNC_CALIBRATION_SAVED",
+                    title = "Tank Calibration Synced",
+                    body = "Ultrasonic bounds saved ($calSummary) and queued for ESP32.",
+                    category = NotificationCategory.SYSTEM_SYNC,
+                    severity = NotificationSeverity.INFO,
+                    telemetrySnapshot = NotificationIntelligenceEngine.formatTelemetryPill(_telemetry.value),
+                    targetTab = NotificationTargetTab.SETTINGS,
+                    inlineAction = NotificationInlineAction.VIEW,
+                    isActiveCritical = false
+                )
             )
             if (!_watchdogState.value.isOffline) {
                 dispatchUnifiedCommand(
@@ -830,6 +918,19 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             clearPendingControl()
             emitToast(ACK_TIMEOUT_TOAST)
             recordActivityLog("ACK TIMEOUT (3500ms) [$logLabel] — reverted to ESP32 state", "WARNING")
+            dispatchExplicitNotification(
+                NotificationEvent(
+                    dedupKey = "SYNC_ACK_TIMEOUT",
+                    title = "Command ACK Timeout (3.5s)",
+                    body = "ESP32 did not confirm [$logLabel]. Control state reverted to live hardware.",
+                    category = NotificationCategory.SYSTEM_SYNC,
+                    severity = NotificationSeverity.HIGH,
+                    telemetrySnapshot = NotificationIntelligenceEngine.formatTelemetryPill(_telemetry.value),
+                    targetTab = NotificationTargetTab.SETTINGS,
+                    inlineAction = NotificationInlineAction.VIEW,
+                    isActiveCritical = false
+                )
+            )
         }
     }
 
@@ -844,6 +945,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     fun muteAlarm() {
         _isAlarmMuted.value = true
         alarmEngine.stop()
+        acknowledgeCriticalAlerts()
         emitToast("Alarm muted — fault monitoring remains active")
     }
 
@@ -1289,8 +1391,15 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     fun prepareForSignOut() {
         cancelActiveMacro()
         clearPendingControl()
+        val installId = _appConfig.value.fcmInstallId
+        if (installId.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                firebaseClient?.deleteFcmToken(installId)
+            }
+        }
         firebaseClient?.disconnect()
         lastConnectedCloudKey = ""
+        lastFcmSyncedKey = ""
         lastServerCloudTelemetry = null
         lastCloudServerElapsedMs = 0L
         _connectionState.value = ConnectionState.AUTH_REQUIRED
@@ -1300,6 +1409,298 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { dao.clearLogs() }
             emitToast("Event console cleared")
+        }
+    }
+
+    // --- Real-Time Notification Engine, Inbox, Floating Pill & Bench-Test Lab ---
+
+    fun setHighlightedFault(code: String?) {
+        _highlightFaultCode.value = code?.takeIf { it.isNotBlank() && it != "NONE" }
+    }
+
+    fun dismissFloatingBanner() {
+        floatingDismissJob?.cancel()
+        floatingDismissJob = null
+        _floatingBanner.value = null
+    }
+
+    fun markNotificationRead(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { notificationDao.markRead(id) }
+        }
+    }
+
+    fun markAllNotificationsRead() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { notificationDao.markAllRead() }
+        }
+    }
+
+    fun deleteNotification(entity: NotificationEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { notificationDao.deleteById(entity.id) }
+        }
+    }
+
+    fun restoreNotification(entity: NotificationEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { notificationDao.insert(entity.copy(id = 0L)) }
+        }
+    }
+
+    fun clearReadNotifications() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { notificationDao.clearReadSafe() }
+            emitToast("Cleared read notifications (active critical faults preserved)")
+        }
+    }
+
+    fun updateNotificationPreferences(prefs: NotificationPreferences) {
+        viewModelScope.launch {
+            prefsRepo.updateNotificationPreferences(prefs)
+            if (!prefs.liveActivityEnabled) {
+                notificationManager.dismissLiveActivity()
+            }
+        }
+    }
+
+    fun toggleAlwaysOnMonitor(enabled: Boolean) {
+        viewModelScope.launch {
+            val updated = _appConfig.value.notifications.copy(alwaysOnMonitorEnabled = enabled)
+            prefsRepo.updateNotificationPreferences(updated)
+            if (enabled) {
+                AquaScadaMonitorService.start(getApplication())
+                emitToast("Always-On Real-Time Monitor enabled")
+            } else {
+                AquaScadaMonitorService.stop(getApplication())
+                emitToast("Always-On Real-Time Monitor stopped")
+            }
+        }
+    }
+
+    /**
+     * Bench-Test Notification Lab #1: Critical Dry-Run Alert (Heads-up + Audio/Haptic + Lockscreen EMERGENCY STOP).
+     */
+    fun simulateCriticalDryRunNotification() {
+        triggerBenchScenario(BenchScenario.DRY_RUN_FAULT)
+        val event = NotificationEvent(
+            dedupKey = "LAB_DRY_RUN_${System.currentTimeMillis()}",
+            title = "Dry-Run Pump Lockout",
+            body = "Pump (IN3) ran at 0.05 L/min (< 0.2 L/min) for > 5s. Tap EMERGENCY STOP or inspect supply.",
+            category = NotificationCategory.CRITICAL,
+            severity = NotificationSeverity.CRITICAL,
+            telemetrySnapshot = "38% • 0.0 L/min",
+            faultCode = FaultCode.DRY_RUN_FAULT.wireName,
+            targetTab = NotificationTargetTab.CONTROLS,
+            inlineAction = NotificationInlineAction.STOP_PUMP,
+            isActiveCritical = true
+        )
+        deliverNotificationEvent(event, forceShade = true)
+    }
+
+    /**
+     * Bench-Test Notification Lab #2: Live Fill Progress (0% -> 100%) determinate progress bar + completion milestone.
+     */
+    fun simulateLiveFillProgressSequence() {
+        liveFillSimJob?.cancel()
+        liveFillSimJob = viewModelScope.launch {
+            val cap = _appConfig.value.calibration.tankCapacityLiters.toInt().coerceAtLeast(100)
+            emitToast("Live Fill Progress simulation started (0% -> 100%)")
+            val steps = listOf(0, 18, 36, 54, 72, 88, 100)
+            for (pct in steps) {
+                val vol = ((pct / 100f) * cap).toInt()
+                val remainingMin = ((100 - pct) / 12).coerceAtLeast(1)
+                notificationManager.postOrUpdateLiveActivity(
+                    LiveActivityState(
+                        isFilling = true,
+                        levelPercent = pct,
+                        volumeLiters = vol,
+                        flowRateLpm = if (pct < 100) 4.8f else 0f,
+                        etaLabel = if (pct < 100) "~$remainingMin min to full" else "Completing..."
+                    )
+                )
+                delay(900L)
+            }
+            notificationManager.dismissLiveActivity()
+            deliverNotificationEvent(
+                NotificationEvent(
+                    dedupKey = "LAB_FILL_COMPLETE_${System.currentTimeMillis()}",
+                    title = "Tank Reached Full",
+                    body = "100% • $cap L ready. Simulated fill cycle completed cleanly.",
+                    category = NotificationCategory.WATER_CYCLES,
+                    severity = NotificationSeverity.DEFAULT,
+                    telemetrySnapshot = "100% • 0.0 L/min",
+                    targetTab = NotificationTargetTab.DASHBOARD,
+                    inlineAction = NotificationInlineAction.VIEW,
+                    isActiveCritical = false
+                ),
+                forceShade = true
+            )
+        }
+    }
+
+    /**
+     * Bench-Test Notification Lab #3: Cloud -> Local LAN Failover Floating Pill + Inbox entry.
+     */
+    fun simulateFailoverPillNotification() {
+        val ip = _appConfig.value.serverIp.ifBlank { "192.168.1.105" }
+        deliverNotificationEvent(
+            NotificationEvent(
+                dedupKey = "LAB_FAILOVER_${System.currentTimeMillis()}",
+                title = "Switched to Local LAN Failover",
+                body = "Cloud stalled — seamlessly rerouted to ws://$ip/ws with 18 ms latency.",
+                category = NotificationCategory.SYSTEM_SYNC,
+                severity = NotificationSeverity.INFO,
+                telemetrySnapshot = NotificationIntelligenceEngine.formatTelemetryPill(_telemetry.value),
+                targetTab = NotificationTargetTab.SETTINGS,
+                inlineAction = NotificationInlineAction.VIEW,
+                isActiveCritical = false
+            ),
+            forceShade = true
+        )
+    }
+
+    /**
+     * Bench-Test Notification Lab #4: Smart Leak Advisor grouped notification & Analytics deep-link.
+     */
+    fun simulateSmartLeakAdvisorNotification() {
+        deliverNotificationEvent(
+            NotificationEvent(
+                dedupKey = "LAB_LEAK_${System.currentTimeMillis()}",
+                title = "Possible Leak Detected",
+                body = "YF-S201 detected 1.4 L/min continuous flow while Inlet, Outlet & Pump relays are OFF.",
+                category = NotificationCategory.SMART_ADVISOR,
+                severity = NotificationSeverity.HIGH,
+                telemetrySnapshot = "${_telemetry.value.levelPercent.toInt()}% • 1.4 L/min",
+                targetTab = NotificationTargetTab.ANALYTICS,
+                inlineAction = NotificationInlineAction.VIEW,
+                isActiveCritical = false
+            ),
+            forceShade = true
+        )
+    }
+
+    private fun evaluateNotificationsForTelemetry(
+        telemetry: TelemetryData,
+        watchdog: WatchdogState,
+        activeLink: ActiveLinkSource
+    ) {
+        val cal = Calendar.getInstance()
+        val minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val evaluation = notificationEngine.evaluateTelemetry(
+            telemetry = telemetry,
+            calibration = _appConfig.value.calibration,
+            watchdog = watchdog,
+            activeLink = activeLink,
+            prefs = _appConfig.value.notifications,
+            nowMs = System.currentTimeMillis(),
+            minuteOfDay = minuteOfDay
+        )
+
+        evaluation.events.forEach { evt ->
+            deliverNotificationEvent(evt, forceShade = false)
+        }
+
+        when (val live = evaluation.liveActivity) {
+            is LiveActivityDecision.ShowOrUpdate -> notificationManager.postOrUpdateLiveActivity(live.state)
+            is LiveActivityDecision.Dismiss -> notificationManager.dismissLiveActivity()
+            is LiveActivityDecision.Unchanged -> Unit
+        }
+    }
+
+    private fun dispatchExplicitNotification(event: NotificationEvent) {
+        val cal = Calendar.getInstance()
+        val minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val allowed = notificationEngine.evaluateExplicitEvent(
+            event = event,
+            prefs = _appConfig.value.notifications,
+            nowMs = System.currentTimeMillis(),
+            minuteOfDay = minuteOfDay
+        ) ?: return
+        deliverNotificationEvent(allowed, forceShade = false)
+    }
+
+    private fun deliverNotificationEvent(event: NotificationEvent, forceShade: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val insertedId = runCatching {
+                val id = notificationDao.insert(
+                    NotificationEntity(
+                        title = event.title,
+                        body = event.body,
+                        category = event.category.wireName,
+                        severity = event.severity.wireName,
+                        telemetrySnapshot = event.telemetrySnapshot,
+                        faultCode = event.faultCode,
+                        targetTab = event.targetTab.route,
+                        isRead = false,
+                        isAcknowledged = false,
+                        isActiveCritical = event.isActiveCritical,
+                        timestamp = event.timestampMs
+                    )
+                )
+                notificationDao.pruneOld(MAX_NOTIFICATION_ROWS)
+                id
+            }.getOrDefault(System.currentTimeMillis())
+
+            val inForeground = AquaNotificationBus.isAppInForeground
+            if (inForeground) {
+                showFloatingPill(insertedId, event)
+            }
+            // Post to Android shade when in background, for critical safety alerts, or when explicitly tested in Lab
+            if (!inForeground || event.category == NotificationCategory.CRITICAL || forceShade) {
+                notificationManager.postEventNotification(event)
+            }
+        }
+    }
+
+    private fun showFloatingPill(id: Long, event: NotificationEvent) {
+        val isSticky = event.category == NotificationCategory.CRITICAL
+        val banner = FloatingNotificationBanner(
+            id = id,
+            title = event.title,
+            body = event.body,
+            category = event.category,
+            severity = event.severity,
+            telemetrySnapshot = event.telemetrySnapshot,
+            faultCode = event.faultCode,
+            targetTab = event.targetTab,
+            inlineAction = event.inlineAction,
+            sticky = isSticky,
+            timestampMs = event.timestampMs
+        )
+        _floatingBanner.value = banner
+        floatingDismissJob?.cancel()
+        if (!isSticky) {
+            floatingDismissJob = viewModelScope.launch {
+                delay(FLOATING_PILL_AUTO_DISMISS_MS)
+                if (_floatingBanner.value?.id == id) {
+                    _floatingBanner.value = null
+                }
+            }
+        }
+    }
+
+    private fun acknowledgeCriticalAlerts() {
+        if (_floatingBanner.value?.sticky == true) {
+            dismissFloatingBanner()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { notificationDao.acknowledgeAllActiveCritical() }
+        }
+    }
+
+    private fun syncCurrentFcmToken(deviceId: String) {
+        val fb = firebaseClient ?: return
+        runCatching {
+            FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
+                if (token.isNullOrBlank()) return@addOnSuccessListener
+                viewModelScope.launch(Dispatchers.IO) {
+                    val installId = prefsRepo.getOrCreateFcmInstallId()
+                    fb.syncFcmToken(installId = installId, token = token, deviceId = deviceId)
+                }
+            }
+        }.onFailure {
+            Log.w(TAG, "FCM token retrieval unavailable: ${it.message}")
         }
     }
 
@@ -1372,6 +1773,8 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         super.onCleared()
         cancelActiveMacro()
+        floatingDismissJob?.cancel()
+        liveFillSimJob?.cancel()
         alarmEngine.destroy()
         wsClient.destroy()
         firebaseClient?.destroy()
@@ -1385,9 +1788,11 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         const val OFFLINE_WATCHDOG_SEC = 10L
         const val OFFLINE_WATCHDOG_MS = 10_000L
         const val HARDWARE_ACK_TIMEOUT_MS = 3_500L
+        const val FLOATING_PILL_AUTO_DISMISS_MS = 4_500L
         const val ACK_TIMEOUT_TOAST = "Command not acknowledged by ESP32. Check connection."
         const val DB_PRUNE_INTERVAL = 50
         const val MAX_SNAPSHOT_ROWS = 1000
         const val MAX_LOG_ROWS = 300
+        const val MAX_NOTIFICATION_ROWS = 250
     }
 }

@@ -2,10 +2,12 @@ package com.example
 
 import android.app.Application
 import android.util.Log
+import com.example.notifications.AquaNotificationChannels
 import com.google.firebase.FirebaseApp
 
 /**
- * Custom Application class initializing Firebase safely and installing a global crash logger.
+ * Custom Application class initializing Firebase safely, registering notification channels,
+ * and installing a global crash logger.
  */
 class AquaIntelApp : Application() {
 
@@ -15,6 +17,7 @@ class AquaIntelApp : Application() {
         super.onCreate()
         installGlobalCrashHandler()
         initializeFirebaseSafely()
+        AquaNotificationChannels.registerAll(this)
     }
 
     private fun initializeFirebaseSafely() {

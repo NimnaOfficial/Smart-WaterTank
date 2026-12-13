@@ -15,8 +15,30 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import java.io.IOException
+import java.util.UUID
 
 private val Context.dataStore by preferencesDataStore(name = "aqua_settings")
+
+@Immutable
+data class NotificationPreferences(
+    val criticalEnabled: Boolean = true,
+    val liveActivityEnabled: Boolean = true,
+    val milestonesEnabled: Boolean = true,
+    val systemSyncEnabled: Boolean = true,
+    val smartAdvisorEnabled: Boolean = true,
+    val alwaysOnMonitorEnabled: Boolean = false,
+    val quietHoursEnabled: Boolean = false,
+    val quietStartMinutes: Int = 22 * 60 + 30, // 22:30
+    val quietEndMinutes: Int = 6 * 60 + 30,    // 06:30
+    val criticalOverridesQuietHours: Boolean = true
+) {
+    fun formatMinutes(totalMinutes: Int): String {
+        val norm = ((totalMinutes % 1440) + 1440) % 1440
+        val h = norm / 60
+        val m = norm % 60
+        return "%02d:%02d".format(h, m)
+    }
+}
 
 @Immutable
 data class AppConfig(
@@ -31,7 +53,9 @@ data class AppConfig(
     val alarmSoundEnabled: Boolean = true,
     val alarmHapticsEnabled: Boolean = true,
     val autoFailoverEnabled: Boolean = true,
-    val calibration: TankCalibration = TankCalibration()
+    val calibration: TankCalibration = TankCalibration(),
+    val notifications: NotificationPreferences = NotificationPreferences(),
+    val fcmInstallId: String = ""
 )
 
 class AppPreferencesRepository(private val context: Context) {
@@ -54,6 +78,19 @@ class AppPreferencesRepository(private val context: Context) {
         val CAL_CAPACITY_KEY = floatPreferencesKey("cal_tank_capacity_liters")
         val CAL_START_PCT_KEY = floatPreferencesKey("cal_auto_fill_start_pct")
         val CAL_STOP_PCT_KEY = floatPreferencesKey("cal_auto_fill_stop_pct")
+
+        // Notification Service Preferences
+        val NOTIF_CRITICAL_KEY = booleanPreferencesKey("notif_critical_enabled")
+        val NOTIF_LIVE_ACTIVITY_KEY = booleanPreferencesKey("notif_live_activity_enabled")
+        val NOTIF_MILESTONES_KEY = booleanPreferencesKey("notif_milestones_enabled")
+        val NOTIF_SYSTEM_SYNC_KEY = booleanPreferencesKey("notif_system_sync_enabled")
+        val NOTIF_SMART_ADVISOR_KEY = booleanPreferencesKey("notif_smart_advisor_enabled")
+        val NOTIF_ALWAYS_ON_MONITOR_KEY = booleanPreferencesKey("notif_always_on_monitor_enabled")
+        val NOTIF_QUIET_HOURS_KEY = booleanPreferencesKey("notif_quiet_hours_enabled")
+        val NOTIF_QUIET_START_MIN_KEY = intPreferencesKey("notif_quiet_start_minutes")
+        val NOTIF_QUIET_END_MIN_KEY = intPreferencesKey("notif_quiet_end_minutes")
+        val NOTIF_CRITICAL_OVERRIDE_QUIET_KEY = booleanPreferencesKey("notif_critical_override_quiet")
+        val FCM_INSTALL_ID_KEY = stringPreferencesKey("fcm_install_id")
 
         const val DEFAULT_PORT = 80
         const val DEFAULT_DEVICE_ID = "aquaintel_01"
@@ -83,6 +120,19 @@ class AppPreferencesRepository(private val context: Context) {
                 autoFillStopPct = prefs[CAL_STOP_PCT_KEY] ?: 95f
             ).sanitized()
 
+            val notifPrefs = NotificationPreferences(
+                criticalEnabled = prefs[NOTIF_CRITICAL_KEY] ?: true,
+                liveActivityEnabled = prefs[NOTIF_LIVE_ACTIVITY_KEY] ?: true,
+                milestonesEnabled = prefs[NOTIF_MILESTONES_KEY] ?: true,
+                systemSyncEnabled = prefs[NOTIF_SYSTEM_SYNC_KEY] ?: true,
+                smartAdvisorEnabled = prefs[NOTIF_SMART_ADVISOR_KEY] ?: true,
+                alwaysOnMonitorEnabled = prefs[NOTIF_ALWAYS_ON_MONITOR_KEY] ?: false,
+                quietHoursEnabled = prefs[NOTIF_QUIET_HOURS_KEY] ?: false,
+                quietStartMinutes = (prefs[NOTIF_QUIET_START_MIN_KEY] ?: (22 * 60 + 30)).coerceIn(0, 1439),
+                quietEndMinutes = (prefs[NOTIF_QUIET_END_MIN_KEY] ?: (6 * 60 + 30)).coerceIn(0, 1439),
+                criticalOverridesQuietHours = prefs[NOTIF_CRITICAL_OVERRIDE_QUIET_KEY] ?: true
+            )
+
             AppConfig(
                 transportMode = resolvedMode,
                 deviceId = (prefs[DEVICE_ID_KEY] ?: DEFAULT_DEVICE_ID).trim().ifEmpty { DEFAULT_DEVICE_ID },
@@ -95,9 +145,28 @@ class AppPreferencesRepository(private val context: Context) {
                 alarmSoundEnabled = prefs[ALARM_SOUND_KEY] ?: true,
                 alarmHapticsEnabled = prefs[ALARM_HAPTICS_KEY] ?: true,
                 autoFailoverEnabled = prefs[AUTO_FAILOVER_KEY] ?: true,
-                calibration = calibration
+                calibration = calibration,
+                notifications = notifPrefs,
+                fcmInstallId = (prefs[FCM_INSTALL_ID_KEY] ?: "").trim()
             )
         }
+
+    suspend fun getOrCreateFcmInstallId(): String {
+        var resolved = ""
+        runCatching {
+            context.dataStore.edit { prefs ->
+                val existing = prefs[FCM_INSTALL_ID_KEY]?.trim().orEmpty()
+                if (existing.isNotEmpty()) {
+                    resolved = existing
+                } else {
+                    val fresh = "android_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                    prefs[FCM_INSTALL_ID_KEY] = fresh
+                    resolved = fresh
+                }
+            }
+        }
+        return resolved.ifEmpty { "android_default" }
+    }
 
     suspend fun updateProMode(enabled: Boolean) {
         runCatching { context.dataStore.edit { it[IS_PRO_MODE_KEY] = enabled } }
@@ -157,6 +226,23 @@ class AppPreferencesRepository(private val context: Context) {
                 it[CAL_CAPACITY_KEY] = safe.tankCapacityLiters
                 it[CAL_START_PCT_KEY] = safe.autoFillStartPct
                 it[CAL_STOP_PCT_KEY] = safe.autoFillStopPct
+            }
+        }
+    }
+
+    suspend fun updateNotificationPreferences(prefs: NotificationPreferences) {
+        runCatching {
+            context.dataStore.edit {
+                it[NOTIF_CRITICAL_KEY] = prefs.criticalEnabled
+                it[NOTIF_LIVE_ACTIVITY_KEY] = prefs.liveActivityEnabled
+                it[NOTIF_MILESTONES_KEY] = prefs.milestonesEnabled
+                it[NOTIF_SYSTEM_SYNC_KEY] = prefs.systemSyncEnabled
+                it[NOTIF_SMART_ADVISOR_KEY] = prefs.smartAdvisorEnabled
+                it[NOTIF_ALWAYS_ON_MONITOR_KEY] = prefs.alwaysOnMonitorEnabled
+                it[NOTIF_QUIET_HOURS_KEY] = prefs.quietHoursEnabled
+                it[NOTIF_QUIET_START_MIN_KEY] = prefs.quietStartMinutes.coerceIn(0, 1439)
+                it[NOTIF_QUIET_END_MIN_KEY] = prefs.quietEndMinutes.coerceIn(0, 1439)
+                it[NOTIF_CRITICAL_OVERRIDE_QUIET_KEY] = prefs.criticalOverridesQuietHours
             }
         }
     }

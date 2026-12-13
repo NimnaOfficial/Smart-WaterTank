@@ -1,5 +1,13 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.app.TimePickerDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,7 +30,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.Wifi
@@ -38,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,16 +56,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.models.BenchScenario
 import com.example.data.models.PendingControlKey
 import com.example.data.models.TankCalibration
 import com.example.data.models.TransportMode
+import com.example.data.preferences.NotificationPreferences
 import com.example.network.AquaWebSocketClient
 import com.example.ui.components.GlassmorphicCard
 import com.example.ui.theme.BloodRed
@@ -84,10 +101,48 @@ fun SettingsCalibrationScreen(
     onUpdateAuxLabel: (String) -> Unit,
     onUpdateAlarmPrefs: (Boolean, Boolean) -> Unit,
     onUpdateAutoFailover: (Boolean) -> Unit,
+    onUpdateNotificationPrefs: (NotificationPreferences) -> Unit,
+    onToggleAlwaysOnMonitor: (Boolean) -> Unit,
+    onSimCriticalDryRunNotif: () -> Unit,
+    onSimLiveFillProgress: () -> Unit,
+    onSimFailoverPill: () -> Unit,
+    onSimSmartLeakAdvisor: () -> Unit,
     onTriggerBenchScenario: (BenchScenario) -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val cfg = uiState.appConfig
     val cal = uiState.calibration
+    val notifPrefs = cfg.notifications
+
+    fun checkNotificationPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    var hasNotificationPermission by remember { mutableStateOf(checkNotificationPermission()) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted
+    }
+
+    // Re-check permission whenever user returns from Android App Notification Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationPermission = checkNotificationPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Calibration draft fields
     var heightDraft by remember(cal.tankHeightCm) { mutableStateOf(cal.tankHeightCm.toInt().toString()) }
@@ -515,7 +570,305 @@ fun SettingsCalibrationScreen(
                 }
             }
 
-            // 5. Bench-Test Simulator Mode
+            // 5. Real-Time Notifications, Quiet Hours & Always-On Monitor
+            item(key = "settings_notifications") {
+                GlassmorphicCard(accentGlow = LuminousCyan) {
+                    SectionHeader(
+                        icon = Icons.Default.Notifications,
+                        title = "NOTIFICATIONS & LIVE ALERTS",
+                        subtitle = "5-tier Android channels, lockscreen actions & Quiet Hours",
+                        accent = LuminousCyan
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Android 13+ POST_NOTIFICATIONS Permission Rationale Card
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = BloodRed.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, BloodRed.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = "Enable Push & Lockscreen Alerts",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextPrimary
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "AquaIntel uses Android notifications for headless pump dry-run protection, overflow warnings, and live tank fill progress.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = LuminousCyan,
+                                            contentColor = OledCanvas
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 44.dp)
+                                            .testTag("request_notif_permission_button")
+                                    ) {
+                                        Text("Allow Alerts", fontWeight = FontWeight.Bold)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                            }
+                                            runCatching { context.startActivity(intent) }
+                                        },
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 44.dp)
+                                            .testTag("open_android_notif_settings")
+                                    ) {
+                                        Text("System Settings", color = TextPrimary)
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "System Permission: Granted",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = SuccessGreen,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    }
+                                    runCatching { context.startActivity(intent) }
+                                },
+                                border = BorderStroke(1.dp, GlassBorder),
+                                modifier = Modifier
+                                    .heightIn(min = 38.dp)
+                                    .testTag("manage_channels_button")
+                            ) {
+                                Text("Manage Channels", color = TextPrimary, fontSize = 12.sp)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
+                    NotificationToggleRow(
+                        title = "Critical Safety & Pump Faults",
+                        subtitle = "Heads-up lockscreen alerts for Dry-Run, Overflow, Blind Spot & Offline",
+                        checked = notifPrefs.criticalEnabled,
+                        accent = BloodRed,
+                        testTagName = "notif_toggle_critical",
+                        onCheckedChange = { onUpdateNotificationPrefs(notifPrefs.copy(criticalEnabled = it)) }
+                    )
+                    NotificationToggleRow(
+                        title = "Live Fill / Drain Progress Bar",
+                        subtitle = "Silent ongoing tracking bar with volume, L/min flow & ETA",
+                        checked = notifPrefs.liveActivityEnabled,
+                        accent = LuminousCyan,
+                        testTagName = "notif_toggle_live_activity",
+                        onCheckedChange = { onUpdateNotificationPrefs(notifPrefs.copy(liveActivityEnabled = it)) }
+                    )
+                    NotificationToggleRow(
+                        title = "Water Level Milestones",
+                        subtitle = "Auto-Fill start, Full completion & Low Water (±3% deadband)",
+                        checked = notifPrefs.milestonesEnabled,
+                        accent = LuminousCyan,
+                        testTagName = "notif_toggle_milestones",
+                        onCheckedChange = { onUpdateNotificationPrefs(notifPrefs.copy(milestonesEnabled = it)) }
+                    )
+                    NotificationToggleRow(
+                        title = "System & Cloud/LAN Sync",
+                        subtitle = "Failover transitions, calibration sync & ACK timeout notices",
+                        checked = notifPrefs.systemSyncEnabled,
+                        accent = ProPurple,
+                        testTagName = "notif_toggle_system_sync",
+                        onCheckedChange = { onUpdateNotificationPrefs(notifPrefs.copy(systemSyncEnabled = it)) }
+                    )
+                    NotificationToggleRow(
+                        title = "Smart Leak & Usage Advisor",
+                        subtitle = "Zero-valve unexpected flow alerts & daily usage insights",
+                        checked = notifPrefs.smartAdvisorEnabled,
+                        accent = WarningAmber,
+                        testTagName = "notif_toggle_smart_advisor",
+                        onCheckedChange = { onUpdateNotificationPrefs(notifPrefs.copy(smartAdvisorEnabled = it)) }
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Always-On Background Foreground Service (OFF by default)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianGlassStrong,
+                        border = BorderStroke(1.dp, if (notifPrefs.alwaysOnMonitorEnabled) ProPurple.copy(alpha = 0.6f) else GlassBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            NotificationToggleRow(
+                                title = "Always-On Real-Time Monitor",
+                                subtitle = "Keeps live Firestore/LAN telemetry watcher active while app is minimized (dataSync service)",
+                                checked = notifPrefs.alwaysOnMonitorEnabled,
+                                accent = ProPurple,
+                                testTagName = "notif_toggle_always_on_monitor",
+                                onCheckedChange = onToggleAlwaysOnMonitor
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Quiet Hours Schedule
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianGlassStrong,
+                        border = BorderStroke(1.dp, GlassBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            NotificationToggleRow(
+                                title = "Quiet Hours Schedule",
+                                subtitle = "Silence non-critical alerts between ${notifPrefs.formatMinutes(notifPrefs.quietStartMinutes)} – ${notifPrefs.formatMinutes(notifPrefs.quietEndMinutes)}",
+                                checked = notifPrefs.quietHoursEnabled,
+                                accent = LuminousCyan,
+                                testTagName = "notif_toggle_quiet_hours",
+                                onCheckedChange = { onUpdateNotificationPrefs(notifPrefs.copy(quietHoursEnabled = it)) }
+                            )
+
+                            if (notifPrefs.quietHoursEnabled) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val h = notifPrefs.quietStartMinutes / 60
+                                            val m = notifPrefs.quietStartMinutes % 60
+                                            TimePickerDialog(
+                                                context,
+                                                { _, hour, minute ->
+                                                    onUpdateNotificationPrefs(
+                                                        notifPrefs.copy(quietStartMinutes = hour * 60 + minute)
+                                                    )
+                                                },
+                                                h,
+                                                m,
+                                                true
+                                            ).show()
+                                        },
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 44.dp)
+                                            .testTag("quiet_hours_start_picker")
+                                    ) {
+                                        Icon(Icons.Default.Schedule, contentDescription = null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Start ${notifPrefs.formatMinutes(notifPrefs.quietStartMinutes)}", color = TextPrimary)
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            val h = notifPrefs.quietEndMinutes / 60
+                                            val m = notifPrefs.quietEndMinutes % 60
+                                            TimePickerDialog(
+                                                context,
+                                                { _, hour, minute ->
+                                                    onUpdateNotificationPrefs(
+                                                        notifPrefs.copy(quietEndMinutes = hour * 60 + minute)
+                                                    )
+                                                },
+                                                h,
+                                                m,
+                                                true
+                                            ).show()
+                                        },
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 44.dp)
+                                            .testTag("quiet_hours_end_picker")
+                                    ) {
+                                        Icon(Icons.Default.Schedule, contentDescription = null, tint = ProPurple, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("End ${notifPrefs.formatMinutes(notifPrefs.quietEndMinutes)}", color = TextPrimary)
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                NotificationToggleRow(
+                                    title = "Critical Safety Overrides Quiet Hours",
+                                    subtitle = "Always sound Dry-Run, Overflow & Offline safety faults at night",
+                                    checked = notifPrefs.criticalOverridesQuietHours,
+                                    accent = BloodRed,
+                                    testTagName = "notif_toggle_critical_override_quiet",
+                                    onCheckedChange = { onUpdateNotificationPrefs(notifPrefs.copy(criticalOverridesQuietHours = it)) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. Interactive Notification Test Lab (Viva & Bench Verification)
+            item(key = "settings_notification_lab") {
+                GlassmorphicCard(accentGlow = WarningAmber) {
+                    SectionHeader(
+                        icon = Icons.Default.NotificationsActive,
+                        title = "NOTIFICATION TEST LAB",
+                        subtitle = "Verify heads-up pills, live progress bar, shade actions & inbox without ESP32",
+                        accent = WarningAmber
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        NotificationLabButton(
+                            title = "Simulate Critical Dry-Run Alert",
+                            subtitle = "Sticky Blood-Red pill + heads-up notification with EMERGENCY STOP & MUTE",
+                            accent = BloodRed,
+                            testTagName = "lab_sim_critical_dry_run",
+                            onClick = onSimCriticalDryRunNotif
+                        )
+                        NotificationLabButton(
+                            title = "Simulate Live Fill Progress (0% → 100%)",
+                            subtitle = "Animated ongoing determinate progress bar + Tank Reached Full milestone",
+                            accent = LuminousCyan,
+                            testTagName = "lab_sim_live_fill",
+                            onClick = onSimLiveFillProgress
+                        )
+                        NotificationLabButton(
+                            title = "Simulate Cloud → LAN Failover Toast",
+                            subtitle = "Purple Obsidian Glass Floating Pill + System & Sync inbox entry",
+                            accent = ProPurple,
+                            testTagName = "lab_sim_failover_pill",
+                            onClick = onSimFailoverPill
+                        )
+                        NotificationLabButton(
+                            title = "Simulate Smart Leak Advisor Insight",
+                            subtitle = "Zero-valve unexpected flow warning deep-linking to Analytics",
+                            accent = WarningAmber,
+                            testTagName = "lab_sim_smart_leak",
+                            onClick = onSimSmartLeakAdvisor
+                        )
+                    }
+                }
+            }
+
+            // 7. Bench-Test Simulator Mode
             item(key = "settings_bench_simulator") {
                 GlassmorphicCard(accentGlow = ProPurple) {
                     SectionHeader(
@@ -594,6 +947,81 @@ private fun SectionHeader(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = TextMuted
+            )
+        }
+    }
+}
+
+@Composable
+private fun NotificationToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    accent: Color,
+    testTagName: String,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = OledCanvas,
+                checkedTrackColor = accent
+            ),
+            modifier = Modifier.testTag(testTagName)
+        )
+    }
+}
+
+@Composable
+private fun NotificationLabButton(
+    title: String,
+    subtitle: String,
+    accent: Color,
+    testTagName: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = ObsidianGlassStrong,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(onClick = onClick)
+            .testTag(testTagName)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = accent
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
             )
         }
     }

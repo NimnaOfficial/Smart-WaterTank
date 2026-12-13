@@ -80,6 +80,7 @@ import com.example.viewmodel.DashboardUiState
 @Composable
 fun ControlsScreen(
     uiState: DashboardUiState,
+    highlightedFaultCode: String? = null,
     onSetMode: (SystemMode) -> Unit,
     onToggleRelay: (RelayChannel, Boolean) -> Unit,
     onEmergencyStop: () -> Unit,
@@ -204,10 +205,29 @@ fun ControlsScreen(
             if (uiState.activeFault.active || telemetry.isSafeLock) {
                 item(key = "controls_reset_fault") {
                     val isResetting = uiState.pendingControl == PendingControlKey.RESET_FAULT
+                    val isDeepLinked = highlightedFaultCode != null &&
+                        (highlightedFaultCode.equals(uiState.activeFault.code.wireName, ignoreCase = true) ||
+                            highlightedFaultCode.equals("DRY_RUN_FAULT", ignoreCase = true))
                     GlassmorphicCard(
                         accentGlow = BloodRed,
-                        borderColor = BloodRed.copy(alpha = 0.7f)
+                        borderColor = if (isDeepLinked) BloodRed else BloodRed.copy(alpha = 0.7f)
                     ) {
+                        if (isDeepLinked) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = BloodRed.copy(alpha = 0.22f),
+                                border = BorderStroke(1.dp, BloodRed)
+                            ) {
+                                Text(
+                                    text = "LINKED FROM SAFETY ALERT • ${highlightedFaultCode.orEmpty()}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Default.Warning, contentDescription = "Fault", tint = BloodRed, modifier = Modifier.size(22.dp))
                             Spacer(modifier = Modifier.width(8.dp))

@@ -301,3 +301,44 @@ test("5. Immutable critical safety audit events enforce append-only and authoriz
   await assertFails(eventsCol(intruderDb).doc("evt_001").get());
   await assertFails(eventsCol(intruderDb).doc("evt_002").set({ ...evtDoc, issuedBy: INTRUDER_UID }));
 });
+
+test("6. Per-user FCM tokens enforce strict owner-only access and schema validation", async () => {
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+  const intruderDb = testEnv.authenticatedContext(INTRUDER_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  const tokenRef = (db, uid = OWNER_UID, id = "android_install_01") =>
+    db.collection("users").doc(uid).collection("fcmTokens").doc(id);
+
+  const validTokenDoc = {
+    token: "fcm_token_example_abcdefghijklmnopqrstuvwxyz_0123456789",
+    platform: "android",
+    deviceId: DEVICE_ID,
+    updatedAt: new Date(Date.now() - 1000),
+  };
+
+  // Owner can create, read, update, and delete own FCM token
+  await assertSucceeds(tokenRef(ownerDb).set(validTokenDoc));
+  await assertSucceeds(tokenRef(ownerDb).get());
+  await assertSucceeds(
+    tokenRef(ownerDb).update({
+      deviceId: "aquaintel_02",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Unauthenticated and intruder access strictly denied
+  await assertFails(tokenRef(unauthDb).get());
+  await assertFails(tokenRef(intruderDb).get());
+  await assertFails(tokenRef(intruderDb).set(validTokenDoc));
+  await assertFails(tokenRef(intruderDb).delete());
+
+  // Schema validation rejects short tokens, invalid platforms, and shadow fields
+  await assertFails(tokenRef(ownerDb, OWNER_UID, "bad_short").set({ ...validTokenDoc, token: "short" }));
+  await assertFails(tokenRef(ownerDb, OWNER_UID, "bad_plat").set({ ...validTokenDoc, platform: "windows" }));
+  await assertFails(tokenRef(ownerDb, OWNER_UID, "bad_shadow").set({ ...validTokenDoc, admin: true }));
+
+  // Owner can clean up token on sign-out
+  await assertSucceeds(tokenRef(ownerDb).delete());
+});
+
