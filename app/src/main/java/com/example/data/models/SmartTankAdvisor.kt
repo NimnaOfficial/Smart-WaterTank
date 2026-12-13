@@ -11,330 +11,202 @@ enum class SmartAdvisorTone {
     CRITICAL
 }
 
-enum class SmartQuickAction {
-    SAFE_TOP_UP,
-    RESUME_AUTO,
-    RESET_FAULT,
-    RECONNECT,
-    GOOGLE_SIGN_IN,
-    TRY_DEMO,
-    SWITCH_LOCAL_LAN
+enum class SmartQuickAction(val label: String) {
+    START_FILL("Start Fill"),
+    EMERGENCY_STOP("Emergency Stop"),
+    RESUME_AUTO("Resume Auto"),
+    RESET_FAULT("Reset Fault"),
+    RECONNECT("Reconnect Now"),
+    GOOGLE_SIGN_IN("Sign in with Google"),
+    START_BENCH_SIM("Try Bench Simulator")
 }
 
 @Immutable
-data class SmartActionSpec(
-    val action: SmartQuickAction,
-    val label: String,
-    val isPrimary: Boolean = true
-)
-
-@Immutable
 data class SmartAdvisorState(
-    val headline: String = "Checking your water tank...",
-    val guidanceText: String = "Connecting to your AquaIntel controller.",
+    val tone: SmartAdvisorTone = SmartAdvisorTone.HEALTHY,
+    val statusPill: String = "STANDBY",
+    val headline: String = "Monitoring Water Tank",
+    val explanation: String = "AJ-SR04T ultrasonic sensor and safety interlocks are active.",
     val etaLabel: String? = null,
-    val tone: SmartAdvisorTone = SmartAdvisorTone.ACTIVE,
-    val checklistSteps: List<String> = emptyList(),
-    val primaryAction: SmartActionSpec? = null,
-    val secondaryAction: SmartActionSpec? = null,
-    val activeMacroStatus: String? = null
+    val primaryAction: SmartQuickAction? = null,
+    val secondaryAction: SmartQuickAction? = null
 )
 
-/**
- * Pure, deterministic Smart Tank Advisor engine:
- * - Translates live v13.0 ESP32 FSM & sensor telemetry into warm, plain-English guidance
- *   for everyday non-technical users with <1ms latency and 100% offline reliability.
- * - Recommends only hardware-safe 1-tap actions that honor ScadaSafetyEngine & Dead-Head guards.
- */
 object SmartTankAdvisor {
 
-    // Nominal household tank reference capacity (liters) for friendly ETA estimates
-    private const val REFERENCE_TANK_LITERS = 500f
+    fun estimateMinutesRemaining(
+        levelPercent: Float,
+        flowRateLpm: Float,
+        calibration: TankCalibration,
+        isFilling: Boolean,
+        isDraining: Boolean
+    ): Int? {
+        if (flowRateLpm < 0.25f) return null
+        val cap = calibration.tankCapacityLiters.coerceAtLeast(10f)
+        return when {
+            isFilling && levelPercent < calibration.autoFillStopPct -> {
+                val targetLiters = (calibration.autoFillStopPct / 100f) * cap
+                val currentLiters = (levelPercent.coerceIn(0f, 100f) / 100f) * cap
+                val remaining = (targetLiters - currentLiters).coerceAtLeast(0f)
+                ceil(remaining / flowRateLpm).toInt().coerceAtLeast(1)
+            }
+            isDraining && levelPercent > 5f -> {
+                val currentLiters = (levelPercent.coerceIn(0f, 100f) / 100f) * cap
+                ceil(currentLiters / flowRateLpm).toInt().coerceAtLeast(1)
+            }
+            else -> null
+        }
+    }
 
     fun evaluate(
         telemetry: TelemetryData,
+        calibration: TankCalibration,
         watchdog: WatchdogState,
         connectionState: ConnectionState,
         transportMode: TransportMode,
         cloudAuthRequired: Boolean,
-        useFiveProbes: Boolean,
+        activeLink: ActiveLinkSource,
         activeMacroStatus: String? = null
     ): SmartAdvisorState {
-        // 0. Guided macro currently executing
-        if (!activeMacroStatus.isNullOrBlank()) {
+        if (activeMacroStatus != null) {
             return SmartAdvisorState(
-                headline = "Starting Safe Fill...",
-                guidanceText = "Automatically opening the water inlet before starting the pump to protect your motor.",
-                etaLabel = activeMacroStatus,
                 tone = SmartAdvisorTone.ACTIVE,
-                activeMacroStatus = activeMacroStatus
+                statusPill = "SYNCING",
+                headline = activeMacroStatus,
+                explanation = "Waiting for ESP32 hardware confirmation before continuing.",
+                primaryAction = SmartQuickAction.EMERGENCY_STOP
             )
         }
 
-        // 1. Cloud Auth Required (only when Firebase Cloud mode & signed out)
-        if (cloudAuthRequired) {
+        if (cloudAuthRequired && activeLink != ActiveLinkSource.LOCAL_LAN) {
             return SmartAdvisorState(
-                headline = "Connect Your Google Account",
-                guidanceText = "Sign in to monitor and control your water tank from anywhere, or try Demo Mode right away.",
                 tone = SmartAdvisorTone.ATTENTION,
-                primaryAction = SmartActionSpec(SmartQuickAction.GOOGLE_SIGN_IN, "Sign in with Google", true),
-                secondaryAction = SmartActionSpec(SmartQuickAction.TRY_DEMO, "Try Demo Mode", false)
+                statusPill = "SIGN-IN REQUIRED",
+                headline = "Connect Cloud SCADA",
+                explanation = "Sign in with Google to sync your ESP32 over Firebase Cloud, or launch Bench Simulator offline.",
+                primaryAction = SmartQuickAction.GOOGLE_SIGN_IN,
+                secondaryAction = SmartQuickAction.START_BENCH_SIM
             )
         }
 
-        // 2. Offline / Waiting for ESP32 Heartbeat
         if (watchdog.isOffline) {
-            val isWaitingCloud = transportMode == TransportMode.FIREBASE_CLOUD &&
-                connectionState == ConnectionState.WAITING_HEARTBEAT
-            val headline = if (isWaitingCloud) {
-                "Waiting for Your Tank Controller"
+            val staleText = if (watchdog.staleSeconds > 0L) {
+                "Last packet ${watchdog.staleSeconds}s ago."
             } else {
-                "Tank Controller Offline"
-            }
-            val guidance = when {
-                watchdog.simulatedOffline ->
-                    "Wi-Fi link is paused in Demo Mode. Your tank's built-in safety controller keeps running automatically."
-                isWaitingCloud ->
-                    "Cloud is ready and waiting for your tank's 5-second heartbeat. Check that your controller has Wi-Fi, or try Demo Mode."
-                else ->
-                    "Lost live connection to your controller. Don't worry — the tank continues protecting itself automatically."
+                "Waiting for ESP32 heartbeat."
             }
             return SmartAdvisorState(
-                headline = headline,
-                guidanceText = guidance,
-                etaLabel = if (watchdog.staleSeconds > 0L) "Last heard ${watchdog.staleSeconds}s ago" else null,
                 tone = SmartAdvisorTone.CRITICAL,
-                primaryAction = SmartActionSpec(
-                    SmartQuickAction.RECONNECT,
-                    if (watchdog.simulatedOffline) "Restore Connection" else "Reconnect Now",
-                    true
-                ),
-                secondaryAction = if (transportMode != TransportMode.SIMULATOR) {
-                    SmartActionSpec(SmartQuickAction.TRY_DEMO, "Try Demo Mode", false)
-                } else null
+                statusPill = "OFFLINE SAFE",
+                headline = "Hardware Offline",
+                explanation = "$staleText Last-known readings are preserved and actuator switches are locked.",
+                primaryAction = SmartQuickAction.RECONNECT,
+                secondaryAction = if (transportMode != TransportMode.SIMULATOR) SmartQuickAction.START_BENCH_SIM else null
             )
         }
 
-        // 3. Dry-Run Fault Lockout
-        if (telemetry.hasEffectiveDryRunFault) {
+        val fault = telemetry.effectiveFault(calibration)
+        if (fault.active) {
             return SmartAdvisorState(
-                headline = "Pump Paused for Safety",
-                guidanceText = "No water flowed for 60 seconds, so the pump shut off automatically to prevent overheating.",
-                etaLabel = "Motor protected",
                 tone = SmartAdvisorTone.CRITICAL,
-                checklistSteps = listOf(
-                    "Check that your main supply tap or source tank has water.",
-                    "Ensure the intake pipe isn't blocked or air-locked.",
-                    "Tap Reset & Resume below once water is available."
-                ),
-                primaryAction = SmartActionSpec(SmartQuickAction.RESET_FAULT, "Reset & Resume", true)
+                statusPill = fault.code.wireName.replace('_', ' '),
+                headline = fault.code.title,
+                explanation = fault.displayMessage(),
+                primaryAction = SmartQuickAction.RESET_FAULT,
+                secondaryAction = SmartQuickAction.EMERGENCY_STOP
             )
         }
 
-        // 4. Probe Wiring / Sensor Fault (with 2-step hardware recovery guidance)
-        if (telemetry.hasEffectiveProbeFault(useFiveProbes)) {
-            val probesRepaired = !telemetry.probes.hasImpossibleWiringFault(useFiveProbes)
-            return if (probesRepaired) {
-                SmartAdvisorState(
-                    headline = "Water Sensors Back to Normal",
-                    guidanceText = "Your tank level sensors look healthy again. Tap below to clear the safety pause and resume automatic care.",
-                    etaLabel = "Ready to clear",
-                    tone = SmartAdvisorTone.ATTENTION,
-                    primaryAction = SmartActionSpec(SmartQuickAction.RESET_FAULT, "Clear Alert & Resume", true)
-                )
-            } else {
-                SmartAdvisorState(
-                    headline = "Water Sensor Check Needed",
-                    guidanceText = "An upper sensor reads wet while a lower sensor reads dry, so filling is safely paused to prevent overflow.",
-                    etaLabel = "Safety pause active",
-                    tone = SmartAdvisorTone.CRITICAL,
-                    checklistSteps = listOf(
-                        "Inspect the tank level sensor wires for a loose connection.",
-                        "Clean any mineral buildup on the water level probes.",
-                        "Once readings match, tap Reset & Resume."
-                    ),
-                    primaryAction = SmartActionSpec(SmartQuickAction.RESET_FAULT, "Try Reset", true)
-                )
-            }
+        val isFilling = telemetry.fsmState == FsmState.FILLING || telemetry.relays.pump
+        val isDraining = telemetry.fsmState == FsmState.DRAINING || (telemetry.relays.outValve && !telemetry.relays.pump)
+        val etaMin = estimateMinutesRemaining(
+            levelPercent = telemetry.levelPercent,
+            flowRateLpm = telemetry.flowRateLpm,
+            calibration = calibration,
+            isFilling = isFilling,
+            isDraining = isDraining
+        )
+        val etaText = etaMin?.let {
+            if (isFilling) "~$it min to ${calibration.autoFillStopPct.toInt()}% full"
+            else "~$it min reserve at current draw"
         }
 
-        // 5. Normal / Active FSM States
-        return when (telemetry.fsmState) {
-            FsmState.STATE_BOOT -> SmartAdvisorState(
-                headline = "Controller Starting Up",
-                guidanceText = "Your water tank controller is running its startup safety check. Live care begins in a moment.",
-                etaLabel = "Initializing...",
-                tone = SmartAdvisorTone.ACTIVE
-            )
-
-            FsmState.STATE_CRITICAL_LOW -> {
-                val eta = estimateFillMinutes(telemetry.levelPercent, telemetry.flowLPM)
-                SmartAdvisorState(
-                    headline = "Water Very Low · Refilling Now",
-                    guidanceText = "Your tank dropped below 20%. House outlet is briefly paused while the pump refills a safe reserve.",
-                    etaLabel = eta ?: "Refilling reserve",
-                    tone = SmartAdvisorTone.CRITICAL
-                )
-            }
-
-            FsmState.STATE_FILLING -> {
-                val eta = estimateFillMinutes(telemetry.levelPercent, telemetry.flowLPM)
-                val dryCountdown = if (telemetry.pump && telemetry.dryRunSec in 1..59) {
-                    "Checking water flow (${60 - telemetry.dryRunSec}s safety timer)"
-                } else null
-                SmartAdvisorState(
-                    headline = if (dryCountdown != null) "Waiting for Water Flow" else "Filling Your Tank",
-                    guidanceText = if (dryCountdown != null) {
-                        "Pump is on, waiting for steady water flow. It will pause automatically if the supply is empty."
-                    } else {
-                        "Water is flowing smoothly at ${"%.1f".format(telemetry.flowLPM)} L/min. Auto-stop will trigger at 100%."
-                    },
-                    etaLabel = dryCountdown ?: eta ?: "Auto-fill active",
-                    tone = if (dryCountdown != null) SmartAdvisorTone.ATTENTION else SmartAdvisorTone.ACTIVE
-                )
-            }
-
-            FsmState.STATE_THROTTLING -> {
-                val stab = telemetry.fullStabilitySec
-                val eta = if (stab in 1..2) {
-                    "Confirming full (${stab}/3s)"
+        if (telemetry.mode == SystemMode.MANUAL) {
+            return SmartAdvisorState(
+                tone = SmartAdvisorTone.ATTENTION,
+                statusPill = "MANUAL OVERRIDE",
+                headline = if (telemetry.relays.pump) {
+                    "Manual Fill • ${"%.1f".format(telemetry.flowRateLpm)} L/min"
                 } else {
-                    estimateFillMinutes(telemetry.levelPercent, telemetry.flowLPM) ?: "Nearly full"
-                }
-                SmartAdvisorState(
-                    headline = if (stab in 1..2) "Almost Full · Confirming Level" else "Topping Up Gently",
-                    guidanceText = if (stab in 1..2) {
-                        "Water reached 100%. Holding steady for 3 seconds before shutting off cleanly."
-                    } else {
-                        "Slowing fill pace as the tank approaches 100% for a gentle, splash-free stop."
-                    },
-                    etaLabel = eta,
-                    tone = SmartAdvisorTone.ATTENTION
-                )
-            }
-
-            FsmState.STATE_FULL -> SmartAdvisorState(
-                headline = "Tank is Full · All Good",
-                guidanceText = "You have 100% water available. Pump is resting and automatic care will refill whenever level dips to 40%.",
-                etaLabel = "Auto-care watching",
-                tone = SmartAdvisorTone.HEALTHY
+                    "Manual Control Active"
+                },
+                explanation = "Auto-fill automation is paused. Return to Auto mode when finished.",
+                etaLabel = etaText,
+                primaryAction = SmartQuickAction.RESUME_AUTO,
+                secondaryAction = SmartQuickAction.EMERGENCY_STOP
             )
+        }
 
-            FsmState.STATE_MANUAL_OVERRIDE -> {
-                val isPaused = !telemetry.pump && !telemetry.inValve && !telemetry.outValve
-                when {
-                    isPaused -> SmartAdvisorState(
-                        headline = "System Paused Safely",
-                        guidanceText = "Pump and valves are shut off. Tap below whenever you're ready to return to automatic care or start a safe top-up.",
-                        etaLabel = "Manual pause",
-                        tone = SmartAdvisorTone.ATTENTION,
-                        primaryAction = SmartActionSpec(SmartQuickAction.RESUME_AUTO, "Resume Auto Care", true),
-                        secondaryAction = if (telemetry.levelPercent < 100) {
-                            SmartActionSpec(SmartQuickAction.SAFE_TOP_UP, "Safe Top-Up", false)
-                        } else null
-                    )
-
-                    telemetry.pump -> {
-                        val eta = estimateFillMinutes(telemetry.levelPercent, telemetry.flowLPM)
-                        SmartAdvisorState(
-                            headline = "Manual Top-Up Running",
-                            guidanceText = "Pump is running manually at ${"%.1f".format(telemetry.flowLPM)} L/min. Switch back to Auto Care when finished.",
-                            etaLabel = eta ?: "Manual fill active",
-                            tone = SmartAdvisorTone.ACTIVE,
-                            primaryAction = SmartActionSpec(SmartQuickAction.RESUME_AUTO, "Return to Auto Care", true)
-                        )
-                    }
-
-                    else -> SmartAdvisorState(
-                        headline = "Manual Control Active",
-                        guidanceText = "Automatic filling is paused while manual mode is on. Return to Auto Care for hands-free management.",
-                        etaLabel = "Manual mode",
-                        tone = SmartAdvisorTone.ATTENTION,
-                        primaryAction = SmartActionSpec(SmartQuickAction.RESUME_AUTO, "Resume Auto Care", true),
-                        secondaryAction = if (telemetry.levelPercent < 100) {
-                            SmartActionSpec(SmartQuickAction.SAFE_TOP_UP, "Safe Top-Up", false)
-                        } else null
-                    )
-                }
-            }
-
-            FsmState.STATE_DRY_RUN_FAULT -> SmartAdvisorState(
-                headline = "Pump Paused for Safety",
-                guidanceText = "No water flowed for 60 seconds, so the pump shut off automatically to prevent overheating.",
-                etaLabel = "Motor protected",
-                tone = SmartAdvisorTone.CRITICAL,
-                primaryAction = SmartActionSpec(SmartQuickAction.RESET_FAULT, "Reset & Resume", true)
+        if (isFilling) {
+            return SmartAdvisorState(
+                tone = SmartAdvisorTone.ACTIVE,
+                statusPill = "FILLING",
+                headline = "Filling Tank • ${"%.1f".format(telemetry.flowRateLpm)} L/min",
+                explanation = "AJ-SR04T ultrasonic level rising smoothly; auto-cutoff armed at ${calibration.autoFillStopPct.toInt()}%.",
+                etaLabel = etaText,
+                primaryAction = SmartQuickAction.EMERGENCY_STOP
             )
+        }
 
-            FsmState.STATE_IDLE -> SmartAdvisorState(
-                headline = "Water Level Healthy",
-                guidanceText = "Tank is at ${telemetry.levelPercent}% with house supply open. Automatic refill will start if it drops to 40%.",
-                etaLabel = "Auto-care ready",
+        if (telemetry.fsmState == FsmState.FULL || telemetry.levelPercent >= calibration.autoFillStopPct) {
+            return SmartAdvisorState(
                 tone = SmartAdvisorTone.HEALTHY,
-                primaryAction = if (telemetry.levelPercent < 100) {
-                    SmartActionSpec(SmartQuickAction.SAFE_TOP_UP, "Safe Top-Up Now", true)
-                } else null
+                statusPill = "TANK FULL",
+                headline = "Tank Full • ${telemetry.volumeLiters.toInt()} L Ready",
+                explanation = "Inlet valve and 12V pump are off. Automatic refill will start below ${calibration.autoFillStartPct.toInt()}%.",
+                primaryAction = null
             )
         }
-    }
 
-    /**
-     * Estimates friendly remaining fill time based on remaining percentage and live YF-S201 flow rate.
-     */
-    fun estimateFillMinutes(levelPercent: Int, flowLpm: Float): String? {
-        if (levelPercent >= 100 || flowLpm < 0.3f) return null
-        val remainingLiters = ((100 - levelPercent).coerceIn(1, 100) / 100f) * REFERENCE_TANK_LITERS
-        val mins = ceil(remainingLiters / flowLpm).toInt().coerceIn(1, 240)
-        return if (mins < 60) {
-            "Est. ~$mins min to full"
-        } else {
-            val hrs = mins / 60
-            val rem = mins % 60
-            if (rem == 0) "Est. ~${hrs}h to full" else "Est. ~${hrs}h ${rem}m to full"
+        if (isDraining) {
+            return SmartAdvisorState(
+                tone = SmartAdvisorTone.ACTIVE,
+                statusPill = "DRAINING",
+                headline = "Water In Use • ${"%.1f".format(telemetry.flowRateLpm)} L/min",
+                explanation = "Outlet valve active. Auto-fill will engage automatically at ${calibration.autoFillStartPct.toInt()}%.",
+                etaLabel = etaText,
+                primaryAction = if (telemetry.levelPercent < 95f) SmartQuickAction.START_FILL else null
+            )
         }
+
+        return SmartAdvisorState(
+            tone = SmartAdvisorTone.HEALTHY,
+            statusPill = if (connectionState == ConnectionState.CONNECTED) "AUTO READY" else "STANDBY",
+            headline = "Tank Healthy • ${"%.1f".format(telemetry.levelPercent)}%",
+            explanation = "${telemetry.volumeLiters.toInt()} L of ${calibration.tankCapacityLiters.toInt()} L available. Auto-fill starts at ${calibration.autoFillStartPct.toInt()}%.",
+            primaryAction = if (telemetry.levelPercent < calibration.autoFillStopPct) SmartQuickAction.START_FILL else null
+        )
     }
 
-    /**
-     * Translates raw SCADA activity logs into friendly plain-English sentences for Simple Mode.
-     */
-    fun humanizeLogMessage(rawMessage: String): String {
-        val msg = rawMessage.trim()
+    fun humanizeLogMessage(raw: String): String {
         return when {
-            msg.contains("STATE_FULL", ignoreCase = true) ->
-                "Tank reached 100% Full — pump shut off automatically."
-            msg.contains("STATE_FILLING", ignoreCase = true) ->
-                "Automatic tank refill started."
-            msg.contains("STATE_THROTTLING", ignoreCase = true) ->
-                "Tank nearly full — slowing fill speed for a smooth stop."
-            msg.contains("STATE_CRITICAL_LOW", ignoreCase = true) || msg.contains("CRITICAL LOW", ignoreCase = true) ->
-                "Water dropped below 20% — refilling now and pausing house outlet."
-            msg.contains("DRY-RUN FAULT", ignoreCase = true) || msg.contains("STATE_DRY_RUN_FAULT", ignoreCase = true) ->
-                "Safety shutoff: pump paused because no water flow was detected."
-            msg.contains("PROBE_WIRING_FAULT", ignoreCase = true) ->
-                "Water level sensor mismatch detected — filling paused safely."
-            msg.contains("STATE_MANUAL_OVERRIDE", ignoreCase = true) ->
-                "Switched to Manual Control mode."
-            msg.contains("STATE_IDLE", ignoreCase = true) ->
-                "Tank resting in automatic standby."
-            msg.contains("STATE_BOOT", ignoreCase = true) ->
-                "Tank controller restarted and running safety check."
-            msg.contains("STOP ALL", ignoreCase = true) ->
-                "Emergency Stop pressed — pump and valves shut off."
-            msg.contains("TX Command: AUTO", ignoreCase = true) ->
-                "Switched back to Automatic Care."
-            msg.contains("TX Command: RESET", ignoreCase = true) ->
-                "Cleared safety alert and requested resume."
-            msg.contains("Dead-Head Guard", ignoreCase = true) ->
-                "Pump protection prevented an unsafe valve/motor combination."
-            msg.contains("Cloud Loopback", ignoreCase = true) ->
-                "Cloud connection test succeeded."
-            msg.contains("Simulated ESP32 Wi-Fi drop", ignoreCase = true) ->
-                "Demo Mode simulated a temporary Wi-Fi disconnect."
-            msg.contains("Simulated ESP32 Wi-Fi link restored", ignoreCase = true) ->
-                "Demo Mode connection restored."
-            msg.startsWith("TX Command:", ignoreCase = true) ->
-                "Sent action: ${msg.removePrefix("TX Command:").trim()}"
-            else -> msg
+            raw.contains("DRY_RUN_FAULT", ignoreCase = true) ->
+                "Pump paused automatically because water flow dropped below 0.2 L/min."
+            raw.contains("ULTRASONIC_BLIND_SPOT", ignoreCase = true) ->
+                "Water got too close to the ultrasonic sensor (< 22 cm) — overflow guard engaged."
+            raw.contains("ULTRASONIC_TIMEOUT", ignoreCase = true) ->
+                "Ultrasonic sensor echo lost — please check the tank probe cable."
+            raw.contains("OVERFLOW_RISK", ignoreCase = true) ->
+                "Tank exceeded 98% — pump blocked to prevent overflow."
+            raw.contains("EMERGENCY_STOP", ignoreCase = true) || raw.contains("STOP ALL", ignoreCase = true) ->
+                "Emergency Stop triggered — all valves and pump switched OFF."
+            raw.contains("LOCAL LAN", ignoreCase = true) && raw.contains("failover", ignoreCase = true) ->
+                "Switched automatically to Local Wi-Fi backup while Cloud was unreachable."
+            raw.contains("CLOUD SYNC", ignoreCase = true) && raw.contains("restored", ignoreCase = true) ->
+                "Cloud Sync reconnected automatically."
+            raw.contains("CALIBRATION", ignoreCase = true) ->
+                "Tank height and ultrasonic calibration updated and synced."
+            else -> raw
         }
     }
 }

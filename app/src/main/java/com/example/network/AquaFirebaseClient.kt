@@ -3,9 +3,14 @@ package com.example.network
 import android.content.Context
 import android.util.Log
 import com.example.R
+import com.example.data.models.FaultCode
+import com.example.data.models.FaultStatus
 import com.example.data.models.FsmState
-import com.example.data.models.ProbeStates
-import com.example.data.models.ScadaCommand
+import com.example.data.models.RelayStates
+import com.example.data.models.ScadaCommandPayload
+import com.example.data.models.SystemMode
+import com.example.data.models.SystemTelemetry
+import com.example.data.models.TankCalibration
 import com.example.data.models.TelemetryData
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
@@ -29,16 +34,15 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Cloud Firestore IoT transport for AquaIntel IoT v13.0.
+ * Hardened Cloud Firestore IoT transport for AquaIntel IoT v13.0 (AJ-SR04T Ultrasonic Rig).
  *
- * Flat shared paths (ESP32 Core 0 REST <-> Android SDK):
- * - devices/{deviceId}                  (ownerUid + authorizedUids allowlist)
- * - devices/{deviceId}/live/telemetry   (single flat telemetry doc)
- * - devices/{deviceId}/live/command     (reboot-safe PENDING command doc)
- * - devices/{deviceId}/live/command_ack (ESP32 ACK confirmation doc)
+ * Uses the named Firestore database from R.string.firestore_database_id with Multi-UID paths:
+ * - devices/{deviceId}                  (ownerUid + bounded authorizedUids 1..10)
+ * - devices/{deviceId}/live/telemetry   (nested ultrasonic, flow, relays, faults, system)
+ * - devices/{deviceId}/live/command     (cmdId, mode, relays, emergencyStop, resetFault, calibration)
+ * - devices/{deviceId}/live/calibration (authoritative Tank & Ultrasonic calibration)
  * - devices/{deviceId}/events/{eventId} (immutable critical safety audit log)
  */
 class AquaFirebaseClient(
@@ -52,7 +56,6 @@ class AquaFirebaseClient(
     )
 
     private val clientLock = Any()
-    private val requestSeq = AtomicInteger(2000)
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     @Volatile
@@ -63,7 +66,8 @@ class AquaFirebaseClient(
 
     private var connectJob: Job? = null
     private var telemetryListener: ListenerRegistration? = null
-    private var ackListener: ListenerRegistration? = null
+    private var commandListener: ListenerRegistration? = null
+    private var calibrationListener: ListenerRegistration? = null
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     override val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -150,7 +154,7 @@ class AquaFirebaseClient(
                 )
                 docRef.set(payload).await()
                 cachedAuthorizedUids = authorized
-                Log.d(TAG, "Claimed new device registry at $path for uid=${ownerUid.take(8)}...")
+                Log.d(TAG, "Claimed device registry at $path")
                 Result.success(Unit)
             } else {
                 val existingOwner = snapshot.getString("ownerUid").orEmpty()
@@ -174,7 +178,6 @@ class AquaFirebaseClient(
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     ).await()
-                    Log.d(TAG, "Updated authorizedUids on $path (${desiredAuth.size} principals)")
                 }
                 Result.success(Unit)
             }
@@ -187,13 +190,12 @@ class AquaFirebaseClient(
     }
 
     private fun attachListenersLocked(deviceId: String) {
-        val telemetryPath = "devices/$deviceId/live/telemetry"
-        val ackPath = "devices/$deviceId/live/command_ack"
-
-        telemetryListener = db.collection(COLLECTION_DEVICES)
+        val liveCol = db.collection(COLLECTION_DEVICES)
             .document(deviceId)
             .collection(SUBCOLLECTION_LIVE)
-            .document(DOC_TELEMETRY)
+
+        val telemetryPath = "devices/$deviceId/live/telemetry"
+        telemetryListener = liveCol.document(DOC_TELEMETRY)
             .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
                 if (error != null) {
                     handleFirestoreError(error, OperationType.GET, telemetryPath)
@@ -201,7 +203,7 @@ class AquaFirebaseClient(
                     scope.launch {
                         _events.send(
                             TransportEvent.TransportError(
-                                "Firestore telemetry listener error: ${error.message ?: error.code}"
+                                "Cloud telemetry error: ${error.message ?: error.code}"
                             )
                         )
                     }
@@ -224,7 +226,7 @@ class AquaFirebaseClient(
 
                 val serverTsMs = (data["updatedAt"] as? Timestamp)?.toDate()?.time
                 val latencyMs = if (!isFromCache && serverTsMs != null) {
-                    (System.currentTimeMillis() - serverTsMs).coerceIn(0L, 60_000L)
+                    (System.currentTimeMillis() - serverTsMs).coerceIn(12L, 60_000L)
                 } else {
                     0L
                 }
@@ -240,53 +242,59 @@ class AquaFirebaseClient(
                 }
             }
 
-        ackListener = db.collection(COLLECTION_DEVICES)
-            .document(deviceId)
-            .collection(SUBCOLLECTION_LIVE)
-            .document(DOC_COMMAND_ACK)
+        val commandPath = "devices/$deviceId/live/command"
+        commandListener = liveCol.document(DOC_COMMAND)
             .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
                 if (error != null) {
-                    handleFirestoreError(error, OperationType.GET, ackPath)
+                    handleFirestoreError(error, OperationType.GET, commandPath)
+                    return@addSnapshotListener
+                }
+                if (snapshot == null || !snapshot.exists() || snapshot.metadata.isFromCache) return@addSnapshotListener
+                val data = snapshot.data ?: return@addSnapshotListener
+                val cmdId = data["cmdId"] as? String ?: return@addSnapshotListener
+                val status = data["status"] as? String ?: return@addSnapshotListener
+                if (status == "EXECUTED" || status == "REJECTED") {
+                    scope.launch {
+                        _events.send(TransportEvent.CloudCommandStatus(cmdId = cmdId, status = status))
+                    }
+                }
+            }
+
+        val calPath = "devices/$deviceId/live/calibration"
+        calibrationListener = liveCol.document(DOC_CALIBRATION)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    handleFirestoreError(error, OperationType.GET, calPath)
                     return@addSnapshotListener
                 }
                 if (snapshot == null || !snapshot.exists()) return@addSnapshotListener
-                // Ignore local cache replays for command ACKs so stale ACKs never unlock buttons
-                if (snapshot.metadata.isFromCache) return@addSnapshotListener
-
                 val data = snapshot.data ?: return@addSnapshotListener
-                val requestId = data["requestId"] as? String ?: ""
-                val command = data["command"] as? String ?: ""
-                if (requestId.isBlank() || command.isBlank()) return@addSnapshotListener
-
-                val accepted = data["accepted"] as? Boolean ?: false
-                val reason = data["reason"] as? String ?: ""
-                val fsmState = FsmState.fromWire(data["fsmState"] as? String)
-
+                val cal = TankCalibration(
+                    tankHeightCm = (data["tankHeightCm"] as? Number)?.toFloat() ?: 100f,
+                    blindSpotCm = (data["blindSpotCm"] as? Number)?.toFloat() ?: 22f,
+                    tankCapacityLiters = (data["tankCapacityLiters"] as? Number)?.toFloat() ?: 500f,
+                    autoFillStartPct = (data["autoFillStartPct"] as? Number)?.toFloat() ?: 30f,
+                    autoFillStopPct = (data["autoFillStopPct"] as? Number)?.toFloat() ?: 95f
+                ).sanitized()
                 scope.launch {
-                    _events.send(
-                        TransportEvent.CloudCommandAck(
-                            requestId = requestId,
-                            command = command,
-                            accepted = accepted,
-                            reason = reason,
-                            fsmState = fsmState
-                        )
-                    )
+                    _events.send(TransportEvent.CloudCalibrationSnapshot(cal))
                 }
             }
     }
 
-    override suspend fun sendCommand(command: String, targetSessionId: String): String? {
+    override suspend fun sendCommandPayload(payload: ScadaCommandPayload): Boolean {
         return withContext(Dispatchers.IO) {
-            val deviceId = activeDeviceId ?: return@withContext null
-            val uid = currentUserIdOrNull() ?: return@withContext null
-            val requestId = "cmd-${System.currentTimeMillis()}-${requestSeq.incrementAndGet()}"
+            val deviceId = activeDeviceId ?: return@withContext false
+            val uid = currentUserIdOrNull() ?: return@withContext false
             val path = "devices/$deviceId/live/command"
-            val payload = mapOf(
-                "command" to command,
-                "requestId" to requestId,
+            val docMap = mapOf(
+                "cmdId" to payload.cmdId.take(96),
+                "mode" to if (payload.mode == SystemMode.MANUAL) "MANUAL" else "AUTO",
+                "relays" to payload.relays.toFirestoreMap(),
+                "emergencyStop" to payload.emergencyStop,
+                "resetFault" to payload.resetFault,
+                "calibration" to payload.calibration.toFirestoreMap(),
                 "status" to "PENDING",
-                "targetSessionId" to targetSessionId.take(64),
                 "issuedBy" to uid,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
@@ -296,15 +304,47 @@ class AquaFirebaseClient(
                     .document(deviceId)
                     .collection(SUBCOLLECTION_LIVE)
                     .document(DOC_COMMAND)
-                    .set(payload)
+                    .set(docMap)
                     .await()
-                Log.d(TAG, "Queued cloud command [$requestId]: $command -> $path")
-                requestId
+                Log.d(TAG, "Queued cloud command [${payload.cmdId}] -> $path")
+                true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.WRITE, path)
-                null
+                false
+            }
+        }
+    }
+
+    suspend fun saveCalibration(deviceId: String, calibration: TankCalibration): Result<Unit> {
+        return withContext(Dispatchers.IO) {
+            val cleanDeviceId = sanitizeDeviceId(deviceId)
+            val path = "devices/$cleanDeviceId/live/calibration"
+            try {
+                val uid = requireUserId()
+                val safe = calibration.sanitized()
+                val payload = mapOf(
+                    "tankHeightCm" to safe.tankHeightCm.toDouble(),
+                    "blindSpotCm" to safe.blindSpotCm.toDouble(),
+                    "tankCapacityLiters" to safe.tankCapacityLiters.toDouble(),
+                    "autoFillStartPct" to safe.autoFillStartPct.toDouble(),
+                    "autoFillStopPct" to safe.autoFillStopPct.toDouble(),
+                    "updatedBy" to uid,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                db.collection(COLLECTION_DEVICES)
+                    .document(cleanDeviceId)
+                    .collection(SUBCOLLECTION_LIVE)
+                    .document(DOC_CALIBRATION)
+                    .set(payload)
+                    .await()
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.WRITE, path)
+                Result.failure(e)
             }
         }
     }
@@ -356,75 +396,61 @@ class AquaFirebaseClient(
     }
 
     /**
-     * Writes a server-timestamped nominal test telemetry document (and matching ACK) so operators
-     * can verify end-to-end Android <-> Cloud Firestore connectivity prior to flashing ESP32 Core 0.
+     * Writes a valid nested AJ-SR04T ultrasonic test telemetry document so operators can verify
+     * end-to-end Android <-> Cloud Firestore sync before flashing the ESP32.
      */
     suspend fun writeLoopbackTestTelemetry(
         deviceId: String,
-        currentSeq: Long,
-        useFiveProbes: Boolean
+        calibration: TankCalibration,
+        uptimeSec: Long,
+        localIp: String
     ): Result<Long> = withContext(Dispatchers.IO) {
         val cleanDeviceId = sanitizeDeviceId(deviceId)
         val telemetryPath = "devices/$cleanDeviceId/live/telemetry"
         try {
             val uid = requireUserId()
-            // Guarantee registry doc exists before writing live subdocuments
             val reg = ensureDeviceRegistry(cleanDeviceId, uid, "")
             if (reg.isFailure) return@withContext Result.failure(reg.exceptionOrNull()!!)
 
-            val nextSeq = (currentSeq.coerceAtLeast(0L)) + 1L
-            val probesMap = buildMap<String, Any?> {
-                if (useFiveProbes) put("p0", true)
-                put("p1", true)
-                put("p2", true)
-                put("p3", false)
-                put("p4", false)
-            }
-            val telemetryPayload = mapOf(
-                "levelPercent" to 40,
-                "probes" to probesMap,
-                "flowLPM" to 4.4,
-                "totalLiters" to 12.6 + (nextSeq * 0.2),
-                "pulses" to (5670 + nextSeq.toInt() * 90),
-                "fsmState" to FsmState.STATE_FILLING.wireName,
-                "inValve" to true,
-                "outValve" to true,
-                "pump" to true,
-                "alarm" to false,
-                "probeFault" to false,
-                "dryRunFault" to false,
-                "fullStabilitySec" to 0,
-                "dryRunSec" to 0,
-                "oledLines" to listOf("FILLING: 40% 4.4L/m", "CLOUD LOOPBACK #$nextSeq"),
-                "bootSessionId" to "cloud-loopback-v13",
-                "deviceIp" to "cloud-loopback",
-                "heartbeatSeq" to nextSeq,
-                "uptimeMs" to (nextSeq * 5000L),
+            val safeCal = calibration.sanitized()
+            val nextUptime = uptimeSec.coerceAtLeast(0L) + 5L
+            val levelPct = 64.5f
+            val distanceCm = safeCal.computeDistanceForLevel(levelPct)
+            val waterDepthCm = safeCal.computeWaterDepthCm(distanceCm)
+            val volumeLiters = safeCal.computeVolumeLiters(levelPct)
+
+            val payload = mapOf(
+                "levelPercent" to levelPct.toDouble(),
+                "distanceCm" to distanceCm.toDouble(),
+                "waterDepthCm" to waterDepthCm.toDouble(),
+                "volumeLiters" to volumeLiters.toDouble(),
+                "flowRateLpm" to 4.8,
+                "sessionLiters" to 18.4,
+                "dailyTotalLiters" to 142.0,
+                "mode" to SystemMode.AUTO.wireName,
+                "fsmState" to FsmState.FILLING.wireName,
+                "relays" to RelayStates(inValve = true, outValve = false, pump = true, aux = false).toFirestoreMap(),
+                "faults" to FaultStatus(active = false, code = FaultCode.NONE, message = "").toFirestoreMap(),
+                "system" to SystemTelemetry(
+                    rssiDbm = -58,
+                    uptimeSec = nextUptime,
+                    core0LoadPct = 22,
+                    core1LoadPct = 14,
+                    localIp = localIp.ifBlank { "192.168.1.105" },
+                    oledOnline = true,
+                    timestamp = System.currentTimeMillis()
+                ).toFirestoreMap(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+
             db.collection(COLLECTION_DEVICES)
                 .document(cleanDeviceId)
                 .collection(SUBCOLLECTION_LIVE)
                 .document(DOC_TELEMETRY)
-                .set(telemetryPayload)
+                .set(payload)
                 .await()
 
-            val ackPayload = mapOf(
-                "requestId" to "loopback-$nextSeq",
-                "command" to ScadaCommand.AUTO,
-                "accepted" to true,
-                "reason" to "Cloud loopback verified (#$nextSeq)",
-                "fsmState" to FsmState.STATE_FILLING.wireName,
-                "processedAt" to FieldValue.serverTimestamp()
-            )
-            db.collection(COLLECTION_DEVICES)
-                .document(cleanDeviceId)
-                .collection(SUBCOLLECTION_LIVE)
-                .document(DOC_COMMAND_ACK)
-                .set(ackPayload)
-                .await()
-
-            Result.success(nextSeq)
+            Result.success(nextUptime)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -433,19 +459,13 @@ class AquaFirebaseClient(
         }
     }
 
-    /**
-     * Appends an immutable critical safety audit event (only STATE_DRY_RUN_FAULT, PROBE_WIRING_FAULT,
-     * STATE_CRITICAL_LOW, STOP ALL, or RESET) to devices/{deviceId}/events/{autoId}.
-     */
     suspend fun recordCriticalSafetyEvent(
         deviceId: String,
         eventType: String,
         message: String,
         telemetry: TelemetryData
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (eventType !in ALLOWED_CRITICAL_EVENTS) {
-            return@withContext Result.success(Unit)
-        }
+        if (eventType !in ALLOWED_CRITICAL_EVENTS) return@withContext Result.success(Unit)
         val cleanDeviceId = sanitizeDeviceId(deviceId)
         val path = "devices/$cleanDeviceId/events"
         try {
@@ -462,9 +482,8 @@ class AquaFirebaseClient(
                 "eventType" to eventType,
                 "message" to message.trim().take(280).ifEmpty { eventType },
                 "fsmState" to telemetry.fsmState.wireName,
-                "levelPercent" to telemetry.levelPercent.coerceIn(0, 100),
-                "flowLPM" to telemetry.flowLPM.toDouble().coerceIn(0.0, 500.0),
-                "bootSessionId" to telemetry.bootSessionId.take(64),
+                "levelPercent" to telemetry.levelPercent.toDouble().coerceIn(0.0, 100.0),
+                "flowRateLpm" to telemetry.flowRateLpm.toDouble().coerceIn(0.0, 500.0),
                 "issuedBy" to uid,
                 "authorizedUids" to authorized,
                 "createdAt" to FieldValue.serverTimestamp()
@@ -484,69 +503,50 @@ class AquaFirebaseClient(
     }
 
     private fun parseTelemetryDocument(data: Map<String, Any>): TelemetryData {
-        val probesRaw = data["probes"] as? Map<*, *>
-        val p0Val = if (probesRaw != null && probesRaw.containsKey("p0")) {
-            probesRaw["p0"] as? Boolean
-        } else {
-            null
-        }
-        val probes = ProbeStates(
-            p0 = p0Val,
-            p1 = probesRaw?.get("p1") as? Boolean ?: false,
-            p2 = probesRaw?.get("p2") as? Boolean ?: false,
-            p3 = probesRaw?.get("p3") as? Boolean ?: false,
-            p4 = probesRaw?.get("p4") as? Boolean ?: false
+        val relaysMap = data["relays"] as? Map<*, *>
+        val relays = RelayStates(
+            inValve = relaysMap?.get("inValve") as? Boolean ?: false,
+            outValve = relaysMap?.get("outValve") as? Boolean ?: false,
+            pump = relaysMap?.get("pump") as? Boolean ?: false,
+            aux = relaysMap?.get("aux") as? Boolean ?: false
         )
 
-        val levelPct = (data["levelPercent"] as? Number)?.toInt()?.coerceIn(0, 100)
-            ?: probes.derivedLevelPercent(useFiveProbes = p0Val != null)
-        val flowLpm = (data["flowLPM"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f
-        val totalLiters = (data["totalLiters"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f
-        val pulses = (data["pulses"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
-        val fsm = FsmState.fromWire(data["fsmState"] as? String)
-        val inValve = data["inValve"] as? Boolean ?: false
-        val outValve = data["outValve"] as? Boolean ?: false
-        val pump = data["pump"] as? Boolean ?: false
-        val alarm = data["alarm"] as? Boolean ?: false
-        val probeFault = data["probeFault"] as? Boolean ?: false
-        val dryRunFault = data["dryRunFault"] as? Boolean ?: false
-        val fullStabilitySec = (data["fullStabilitySec"] as? Number)?.toInt()?.coerceIn(0, 3) ?: 0
-        val dryRunSec = (data["dryRunSec"] as? Number)?.toInt()?.coerceAtLeast(0) ?: 0
-        val oledLines = (data["oledLines"] as? List<*>)
-            ?.mapNotNull { it as? String }
-            ?.take(4)
-            ?.ifEmpty { null }
-            ?: listOf(
-                "${fsm.shortLabel}: $levelPct% ${"%.1f".format(flowLpm)}L/m",
-                "IN:${if (inValve) "ON" else "OFF"} PMP:${if (pump) "ON" else "OFF"} OUT:${if (outValve) "ON" else "OFF"}"
-            )
-        val bootSessionId = (data["bootSessionId"] as? String).orEmpty()
-        val deviceIp = (data["deviceIp"] as? String).orEmpty()
-        val heartbeatSeq = (data["heartbeatSeq"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
-        val uptimeMs = (data["uptimeMs"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
-        val tsMs = (data["updatedAt"] as? Timestamp)?.toDate()?.time ?: System.currentTimeMillis()
+        val faultsMap = data["faults"] as? Map<*, *>
+        val faultCode = FaultCode.fromWire(faultsMap?.get("code") as? String)
+        val faultActive = (faultsMap?.get("active") as? Boolean ?: false) || faultCode != FaultCode.NONE
+        val faults = FaultStatus(
+            active = faultActive,
+            code = faultCode,
+            message = (faultsMap?.get("message") as? String).orEmpty()
+        )
 
+        val sysMap = data["system"] as? Map<*, *>
+        val serverTsMs = (data["updatedAt"] as? Timestamp)?.toDate()?.time
+        val system = SystemTelemetry(
+            rssiDbm = (sysMap?.get("rssiDbm") as? Number)?.toInt()?.coerceIn(-120, 0) ?: -60,
+            uptimeSec = (sysMap?.get("uptimeSec") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
+            core0LoadPct = (sysMap?.get("core0LoadPct") as? Number)?.toInt()?.coerceIn(0, 100) ?: 0,
+            core1LoadPct = (sysMap?.get("core1LoadPct") as? Number)?.toInt()?.coerceIn(0, 100) ?: 0,
+            localIp = (sysMap?.get("localIp") as? String).orEmpty(),
+            oledOnline = sysMap?.get("oledOnline") as? Boolean ?: true,
+            timestamp = (sysMap?.get("timestamp") as? Number)?.toLong() ?: serverTsMs ?: System.currentTimeMillis()
+        )
+
+        val levelPct = (data["levelPercent"] as? Number)?.toFloat()?.coerceIn(0f, 100f) ?: 0f
         return TelemetryData(
             levelPercent = levelPct,
-            probes = probes,
-            flowLPM = flowLpm,
-            totalLiters = totalLiters,
-            pulses = pulses,
-            fsmState = fsm,
-            inValve = inValve,
-            outValve = outValve,
-            pump = pump,
-            alarm = alarm,
-            probeFault = probeFault,
-            dryRunFault = dryRunFault,
-            fullStabilitySec = fullStabilitySec,
-            dryRunSec = dryRunSec,
-            oledLines = oledLines,
-            timestamp = tsMs,
-            bootSessionId = bootSessionId,
-            deviceIp = deviceIp,
-            heartbeatSeq = heartbeatSeq,
-            uptimeMs = uptimeMs
+            smoothedLevelPercent = levelPct,
+            distanceCm = (data["distanceCm"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f,
+            waterDepthCm = (data["waterDepthCm"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f,
+            volumeLiters = (data["volumeLiters"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f,
+            flowRateLpm = (data["flowRateLpm"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f,
+            sessionLiters = (data["sessionLiters"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f,
+            dailyTotalLiters = (data["dailyTotalLiters"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f,
+            mode = SystemMode.fromWire(data["mode"] as? String),
+            fsmState = FsmState.fromWire(data["fsmState"] as? String),
+            relays = relays,
+            faults = faults,
+            system = system
         )
     }
 
@@ -558,7 +558,6 @@ class AquaFirebaseClient(
         return buildList {
             add(ownerUid)
             if (esp32AuthUid.isNotBlank()) add(esp32AuthUid)
-            // Keep any additional pre-authorized UIDs when esp32AuthUid wasn't cleared
             if (esp32AuthUid.isBlank()) {
                 existing.filter { it != ownerUid && it.isNotBlank() }.forEach { add(it) }
             }
@@ -570,8 +569,10 @@ class AquaFirebaseClient(
         connectJob = null
         telemetryListener?.remove()
         telemetryListener = null
-        ackListener?.remove()
-        ackListener = null
+        commandListener?.remove()
+        commandListener = null
+        calibrationListener?.remove()
+        calibrationListener = null
     }
 
     override fun disconnect() {
@@ -594,20 +595,20 @@ class AquaFirebaseClient(
         private const val SUBCOLLECTION_EVENTS = "events"
         private const val DOC_TELEMETRY = "telemetry"
         private const val DOC_COMMAND = "command"
-        private const val DOC_COMMAND_ACK = "command_ack"
+        private const val DOC_CALIBRATION = "calibration"
 
         val DEVICE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
 
         private val ALLOWED_CRITICAL_EVENTS = setOf(
-            "STATE_DRY_RUN_FAULT",
-            "PROBE_WIRING_FAULT",
-            "STATE_CRITICAL_LOW",
-            "STOP ALL",
-            "RESET"
+            "DRY_RUN_FAULT",
+            "ULTRASONIC_BLIND_SPOT",
+            "ULTRASONIC_TIMEOUT",
+            "OVERFLOW_RISK",
+            "EMERGENCY_STOP",
+            "RESET_FAULT",
+            "CALIBRATION_UPDATE"
         )
 
-        fun sanitizeDeviceId(raw: String): String {
-            return raw.trim().ifEmpty { "aquaintel_01" }
-        }
+        fun sanitizeDeviceId(raw: String): String = raw.trim().ifEmpty { "aquaintel_01" }
     }
 }

@@ -1,410 +1,359 @@
 package com.example
 
+import com.example.data.models.ActiveLinkSource
 import com.example.data.models.CommandGuardResult
+import com.example.data.models.FaultCode
+import com.example.data.models.FaultStatus
 import com.example.data.models.FsmState
-import com.example.data.models.ProbeStates
-import com.example.data.models.ScadaCommand
+import com.example.data.models.PendingControlKey
+import com.example.data.models.RelayChannel
+import com.example.data.models.RelayStates
+import com.example.data.models.ScadaCommandPayload
 import com.example.data.models.ScadaSafetyEngine
 import com.example.data.models.SmartAdvisorTone
 import com.example.data.models.SmartQuickAction
 import com.example.data.models.SmartTankAdvisor
+import com.example.data.models.SystemMode
+import com.example.data.models.SystemTelemetry
+import com.example.data.models.TankCalibration
 import com.example.data.models.TelemetryData
 import com.example.data.models.TransportMode
 import com.example.data.models.WatchdogState
 import com.example.network.AquaWebSocketClient
 import com.example.network.ConnectionState
+import com.example.network.TelemetryJsonParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class AquaIntelSafetyTest {
 
-    // --- 1. ProbeStates: 4-probe vs 5-probe, p0 == null, and impossible wiring faults ---
+    // --- 1. AJ-SR04T Ultrasonic Calibration Math & Validation ---
 
     @Test
-    fun `4-probe stepped level derivation matches BC547 thresholds`() {
-        assertEquals(0, ProbeStates(p1 = false, p2 = false, p3 = false, p4 = false).derivedLevelPercent(false))
-        assertEquals(20, ProbeStates(p1 = true, p2 = false, p3 = false, p4 = false).derivedLevelPercent(false))
-        assertEquals(40, ProbeStates(p1 = true, p2 = true, p3 = false, p4 = false).derivedLevelPercent(false))
-        assertEquals(75, ProbeStates(p1 = true, p2 = true, p3 = true, p4 = false).derivedLevelPercent(false))
-        assertEquals(100, ProbeStates(p1 = true, p2 = true, p3 = true, p4 = true).derivedLevelPercent(false))
-    }
-
-    @Test
-    fun `5-probe stepped level derivation includes 10 percent P0 checkpoint`() {
-        val p0Only = ProbeStates(p0 = true, p1 = false, p2 = false, p3 = false, p4 = false)
-        assertEquals(10, p0Only.derivedLevelPercent(useFiveProbes = true))
-        assertEquals(0, p0Only.derivedLevelPercent(useFiveProbes = false))
-    }
-
-    @Test
-    fun `omitted P0 in 5-probe mode marks channel unreported without false fault`() {
-        val probes = ProbeStates(p0 = null, p1 = true, p2 = true, p3 = false, p4 = false)
-        val channels = probes.orderedChannels(useFiveProbes = true)
-        val p0Channel = channels.first { it.id == "P0" }
-
-        assertFalse("Unreported P0 must have isReported=false", p0Channel.isReported)
-        assertFalse("Unreported P0 must not fabricate a wet state from P1", p0Channel.isWet)
-        assertFalse("Unreported P0 must not trigger a false wiring fault", probes.hasImpossibleWiringFault(true))
-    }
-
-    @Test
-    fun `impossible wet-above-dry probe combination flags exact conflicting probes`() {
-        val faultProbes = ProbeStates(p1 = true, p2 = false, p3 = true, p4 = false)
-        assertTrue(faultProbes.hasImpossibleWiringFault(useFiveProbes = false))
-
-        val channels = faultProbes.orderedChannels(useFiveProbes = false)
-        val p1 = channels.first { it.id == "P1" }
-        val p2 = channels.first { it.id == "P2" }
-        val p3 = channels.first { it.id == "P3" }
-        val p4 = channels.first { it.id == "P4" }
-
-        assertFalse(p1.isFault)
-        assertTrue("P2 (DRY under wet P3) must be flagged", p2.isFault)
-        assertTrue("P3 (WET above dry P2) must be flagged", p3.isFault)
-        assertFalse(p4.isFault)
-        assertTrue(faultProbes.conflictingSummary(false).contains("P2"))
-        assertTrue(faultProbes.conflictingSummary(false).contains("P3"))
-    }
-
-    @Test
-    fun `5-probe P0 dry below P1 wet triggers fault only when 5-probe mode is enabled`() {
-        val probes = ProbeStates(p0 = false, p1 = true, p2 = false, p3 = false, p4 = false)
-        assertFalse(probes.hasImpossibleWiringFault(useFiveProbes = false))
-        assertTrue(probes.hasImpossibleWiringFault(useFiveProbes = true))
-    }
-
-    // --- 2. TelemetryData: Mutually exclusive LED precedence ---
-
-    @Test
-    fun `Red LED strictly overrides Green LED at 100 percent during fault`() {
-        val fullWithDryRun = TelemetryData(
-            levelPercent = 100,
-            probes = ProbeStates.forLevel(100, false),
-            fsmState = FsmState.STATE_DRY_RUN_FAULT,
-            dryRunFault = true
+    fun `AJ-SR04T calibration computes continuous depth, level percent, and volume accurately`() {
+        val cal = TankCalibration(
+            tankHeightCm = 122f,
+            blindSpotCm = 22f,
+            tankCapacityLiters = 500f,
+            autoFillStartPct = 30f,
+            autoFillStopPct = 95f
         )
-        val dryRunLeds = fullWithDryRun.ledStatus(useFiveProbes = false)
-        assertTrue(dryRunLeds.red)
-        assertFalse("Green LED must NEVER light while Red LED is active", dryRunLeds.green)
-        assertFalse(dryRunLeds.blue)
+        assertNull(cal.validate())
+        assertEquals(100f, cal.usableColumnCm, 0.01f)
 
-        val fullWithProbeFault = TelemetryData(
-            levelPercent = 100,
-            probes = ProbeStates(p1 = true, p2 = false, p3 = true, p4 = true),
-            fsmState = FsmState.STATE_FULL,
-            probeFault = false
-        )
-        val probeFaultLeds = fullWithProbeFault.ledStatus(useFiveProbes = false)
-        assertTrue(probeFaultLeds.red)
-        assertFalse("Green LED must NEVER light during impossible probe fault", probeFaultLeds.green)
-        assertFalse(probeFaultLeds.blue)
+        // At 72 cm distance from sensor -> 50 cm water depth -> 50% level -> 250 L
+        assertEquals(50f, cal.computeWaterDepthCm(72f), 0.01f)
+        assertEquals(50f, cal.computeLevelPercent(72f), 0.01f)
+        assertEquals(250f, cal.computeVolumeLiters(50f), 0.01f)
+
+        // At blind spot boundary (22 cm) -> 100% full
+        assertEquals(100f, cal.computeLevelPercent(22f), 0.01f)
+
+        // Round-trip level -> distance -> level
+        val distFor65 = cal.computeDistanceForLevel(65f)
+        assertEquals(65f, cal.computeLevelPercent(distFor65), 0.05f)
     }
 
     @Test
-    fun `Green and Blue LEDs are mutually exclusive in nominal and full states`() {
-        val full = TelemetryData(
-            levelPercent = 100,
-            probes = ProbeStates.forLevel(100, false),
-            fsmState = FsmState.STATE_FULL
-        )
-        val fullLeds = full.ledStatus(false)
-        assertTrue(fullLeds.green)
-        assertFalse(fullLeds.blue)
-        assertFalse(fullLeds.red)
-
-        val nominal = TelemetryData(
-            levelPercent = 75,
-            probes = ProbeStates.forLevel(75, false),
-            fsmState = FsmState.STATE_THROTTLING
-        )
-        val nominalLeds = nominal.ledStatus(false)
-        assertFalse(nominalLeds.green)
-        assertTrue(nominalLeds.blue)
-        assertFalse(nominalLeds.red)
+    fun `TankCalibration rejects invalid blind spot or inverted auto-fill thresholds`() {
+        assertNotNull(TankCalibration(tankHeightCm = 20f, blindSpotCm = 22f).validate())
+        assertNotNull(TankCalibration(autoFillStartPct = 85f, autoFillStopPct = 80f).validate())
+        assertNotNull(TankCalibration(blindSpotCm = 5f).validate())
     }
 
-    // --- 3. AquaWebSocketClient.buildWebSocketUrl ---
+    // --- 2. Ultrasonic Fault Detection & EMA Ripple Smoothing ---
 
     @Test
-    fun `buildWebSocketUrl handles bare IP, ip-port, ws-ip, and ws-ip-port cleanly`() {
-        assertEquals("ws://192.168.1.50:8765", AquaWebSocketClient.buildWebSocketUrl("192.168.1.50", 8765))
-        assertEquals("ws://192.168.1.50:9000", AquaWebSocketClient.buildWebSocketUrl("192.168.1.50:9000", 8765))
-        assertEquals("ws://192.168.1.50:8765", AquaWebSocketClient.buildWebSocketUrl("ws://192.168.1.50", 8765))
-        assertEquals("ws://192.168.1.50:9000", AquaWebSocketClient.buildWebSocketUrl("ws://192.168.1.50:9000", 8765))
-        assertEquals("wss://tank.local:8443/ws", AquaWebSocketClient.buildWebSocketUrl("wss://tank.local/ws", 8443))
+    fun `effectiveFault flags ULTRASONIC_BLIND_SPOT below 22 cm and ULTRASONIC_TIMEOUT at 0 cm`() {
+        val cal = TankCalibration(tankHeightCm = 122f, blindSpotCm = 22f)
+
+        val blindSpotTel = TelemetryData(
+            levelPercent = 99f,
+            distanceCm = 17.5f,
+            system = SystemTelemetry(timestamp = 1710000000L)
+        )
+        val blindFault = blindSpotTel.effectiveFault(cal)
+        assertTrue(blindFault.active)
+        assertEquals(FaultCode.ULTRASONIC_BLIND_SPOT, blindFault.code)
+
+        val timeoutTel = TelemetryData(
+            levelPercent = 0f,
+            distanceCm = 0f,
+            system = SystemTelemetry(timestamp = 1710000000L)
+        )
+        val timeoutFault = timeoutTel.effectiveFault(cal)
+        assertTrue(timeoutFault.active)
+        assertEquals(FaultCode.ULTRASONIC_TIMEOUT, timeoutFault.code)
     }
 
-    // --- 4. Safety Interlocks: Bidirectional Dead-Head Guard, STOP ALL latch, PROBE_WIRING_FAULT lock ---
+    @Test
+    fun `smoothLevelEma dampens small ripple fluctuations and snaps on large jumps`() {
+        val damped = ScadaSafetyEngine.smoothLevelEma(previous = 50f, incoming = 52f, hasPrevious = true, alpha = 0.35f)
+        assertEquals(50.7f, damped, 0.01f)
+
+        val snapped = ScadaSafetyEngine.smoothLevelEma(previous = 50f, incoming = 75f, hasPrevious = true)
+        assertEquals(75f, snapped, 0.01f)
+
+        val initial = ScadaSafetyEngine.smoothLevelEma(previous = 0f, incoming = 42f, hasPrevious = false)
+        assertEquals(42f, initial, 0.01f)
+    }
+
+    // --- 3. YF-S201 Dry-Run Pump Protection (> 5s at < 0.2 L/min) ---
 
     @Test
-    fun `bidirectional Dead-Head Guard blocks PUMP ON when IN closed and IN CLOSE when PUMP running`() {
-        val manualInClosed = TelemetryData(
-            fsmState = FsmState.STATE_MANUAL_OVERRIDE,
-            inValve = false,
-            pump = false
-        )
-        val pumpBlocked = ScadaSafetyEngine.validateCommand(ScadaCommand.PUMP_ON, manualInClosed, isOffline = false)
-        assertTrue(pumpBlocked is CommandGuardResult.Blocked)
-        assertTrue((pumpBlocked as CommandGuardResult.Blocked).toastMessage.contains("Open IN VALVE"))
+    fun `evaluateDryRun trips strictly after 5 seconds when pump is ON with flow below 0_2 Lpm`() {
+        var elapsed = 0
+        repeat(5) {
+            val (next, tripped) = ScadaSafetyEngine.evaluateDryRun(pumpOn = true, flowRateLpm = 0.1f, previousElapsedSec = elapsed)
+            elapsed = next
+            assertFalse("Must not trip at ${elapsed}s", tripped)
+        }
+        val (sixth, tripped) = ScadaSafetyEngine.evaluateDryRun(pumpOn = true, flowRateLpm = 0.05f, previousElapsedSec = elapsed)
+        assertEquals(6, sixth)
+        assertTrue("Must trip after > 5s of dry run", tripped)
 
-        val manualPumpRunning = TelemetryData(
-            fsmState = FsmState.STATE_MANUAL_OVERRIDE,
-            inValve = true,
-            pump = true
-        )
-        val inCloseBlocked = ScadaSafetyEngine.validateCommand(ScadaCommand.IN_CLOSE, manualPumpRunning, isOffline = false)
-        assertTrue(inCloseBlocked is CommandGuardResult.Blocked)
-        assertTrue((inCloseBlocked as CommandGuardResult.Blocked).toastMessage.contains("Stop PUMP before closing IN VALVE"))
+        // Healthy flow immediately resets counter
+        val (resetSec, resetTripped) = ScadaSafetyEngine.evaluateDryRun(pumpOn = true, flowRateLpm = 2.4f, previousElapsedSec = sixth)
+        assertEquals(0, resetSec)
+        assertFalse(resetTripped)
+    }
 
-        // Allowed once prerequisites are met
-        val manualInOpenPumpOff = TelemetryData(
-            fsmState = FsmState.STATE_MANUAL_OVERRIDE,
-            inValve = true,
-            pump = false
+    // --- 4. 4-Channel Active-LOW Relay Hardware-Safe Interlocks ---
+
+    @Test
+    fun `validateRelayToggle enforces AUTO lock, 98 pct overflow block, DRY_RUN lock, and Dead-Head Guard`() {
+        val cal = TankCalibration()
+
+        // Locked in AUTO mode
+        val autoTel = TelemetryData(mode = SystemMode.AUTO, levelPercent = 40f, distanceCm = 70f)
+        val autoBlocked = ScadaSafetyEngine.validateRelayToggle(RelayChannel.IN_VALVE, true, autoTel, cal, isOffline = false)
+        assertTrue(autoBlocked is CommandGuardResult.Blocked)
+        assertTrue((autoBlocked as CommandGuardResult.Blocked).toastMessage.contains("MANUAL"))
+
+        // Overflow >= 98% blocks Pump ON
+        val fullTel = TelemetryData(
+            mode = SystemMode.MANUAL,
+            levelPercent = 98.5f,
+            distanceCm = 24f,
+            relays = RelayStates(inValve = true, pump = false)
         )
+        val overflowBlocked = ScadaSafetyEngine.validateRelayToggle(RelayChannel.PUMP, true, fullTel, cal, isOffline = false)
+        assertTrue(overflowBlocked is CommandGuardResult.Blocked)
+        assertTrue((overflowBlocked as CommandGuardResult.Blocked).toastMessage.contains("98%"))
+
+        // DRY_RUN_FAULT blocks Pump ON until Reset Fault
+        val dryRunTel = TelemetryData(
+            mode = SystemMode.MANUAL,
+            levelPercent = 45f,
+            distanceCm = 65f,
+            relays = RelayStates(inValve = true, pump = false),
+            faults = FaultStatus(active = true, code = FaultCode.DRY_RUN_FAULT)
+        )
+        val dryBlocked = ScadaSafetyEngine.validateRelayToggle(RelayChannel.PUMP, true, dryRunTel, cal, isOffline = false)
+        assertTrue(dryBlocked is CommandGuardResult.Blocked)
+        assertTrue((dryBlocked as CommandGuardResult.Blocked).toastMessage.contains("Reset Fault"))
+
+        // Bidirectional Dead-Head Guard: Pump ON requires IN1 open; IN1 close requires Pump OFF
+        val closedInletTel = TelemetryData(
+            mode = SystemMode.MANUAL,
+            levelPercent = 45f,
+            distanceCm = 65f,
+            relays = RelayStates(inValve = false, pump = false)
+        )
+        assertTrue(
+            ScadaSafetyEngine.validateRelayToggle(RelayChannel.PUMP, true, closedInletTel, cal, isOffline = false)
+                is CommandGuardResult.Blocked
+        )
+
+        val pumpRunningTel = closedInletTel.copy(relays = RelayStates(inValve = true, pump = true))
+        assertTrue(
+            ScadaSafetyEngine.validateRelayToggle(RelayChannel.IN_VALVE, false, pumpRunningTel, cal, isOffline = false)
+                is CommandGuardResult.Blocked
+        )
+
+        // Allowed when IN1 open, level < 98%, no fault, MANUAL, online
+        val validPumpStartTel = closedInletTel.copy(relays = RelayStates(inValve = true, pump = false))
         assertEquals(
             CommandGuardResult.Allowed,
-            ScadaSafetyEngine.validateCommand(ScadaCommand.PUMP_ON, manualInOpenPumpOff, isOffline = false)
+            ScadaSafetyEngine.validateRelayToggle(RelayChannel.PUMP, true, validPumpStartTel, cal, isOffline = false)
         )
-        assertEquals(
-            CommandGuardResult.Allowed,
-            ScadaSafetyEngine.validateCommand(ScadaCommand.IN_CLOSE, manualInOpenPumpOff, isOffline = false)
+
+        // Offline blocks all relays
+        assertTrue(
+            ScadaSafetyEngine.validateRelayToggle(RelayChannel.AUX, true, validPumpStartTel, cal, isOffline = true)
+                is CommandGuardResult.Blocked
         )
     }
 
+    // --- 5. Hardware-ACK Confirmation & Cache-Safe Watchdog ---
+
     @Test
-    fun `STOP ALL latches into STATE_MANUAL_OVERRIDE with all actuators OFF`() {
-        val filling = TelemetryData(
-            levelPercent = 20,
-            probes = ProbeStates.forLevel(20, false),
-            fsmState = FsmState.STATE_FILLING,
-            inValve = true,
-            outValve = true,
-            pump = true,
-            alarm = true,
-            flowLPM = 4.6f
+    fun `isCommandConfirmed reconciles relay toggles, mode switches, emergency stop, and fault reset`() {
+        val payload = ScadaCommandPayload(
+            cmdId = "cmd-101",
+            mode = SystemMode.MANUAL,
+            relays = RelayStates(inValve = true, outValve = false, pump = true, aux = false)
         )
-
-        val stopped = ScadaSafetyEngine.applyEmergencyStopAll(filling, nowMs = 123456L)
-        assertEquals(FsmState.STATE_MANUAL_OVERRIDE, stopped.fsmState)
-        assertFalse(stopped.inValve)
-        assertFalse(stopped.outValve)
-        assertFalse(stopped.pump)
-        assertFalse(stopped.alarm)
-        assertEquals(0f, stopped.flowLPM, 0.001f)
-        assertEquals(listOf("EMERGENCY STOP ALL", "LATCHED MANUAL OFF"), stopped.oledLines)
-
-        assertTrue(ScadaSafetyEngine.isCommandReconciled(ScadaCommand.STOP_ALL, stopped, useFiveProbes = false))
+        val confirmedTel = TelemetryData(
+            mode = SystemMode.MANUAL,
+            relays = RelayStates(inValve = true, outValve = false, pump = true, aux = false)
+        )
+        assertTrue(ScadaSafetyEngine.isCommandConfirmed(PendingControlKey.PUMP, payload, confirmedTel))
         assertFalse(
-            "STOP ALL must NOT reconcile if ESP32 dropped into auto STATE_IDLE",
-            ScadaSafetyEngine.isCommandReconciled(
-                ScadaCommand.STOP_ALL,
-                stopped.copy(fsmState = FsmState.STATE_IDLE),
-                useFiveProbes = false
+            ScadaSafetyEngine.isCommandConfirmed(
+                PendingControlKey.PUMP,
+                payload,
+                confirmedTel.copy(relays = RelayStates(inValve = true, pump = false))
+            )
+        )
+        assertTrue(
+            ScadaSafetyEngine.isCommandConfirmed(
+                PendingControlKey.EMERGENCY_STOP,
+                payload.copy(emergencyStop = true),
+                TelemetryData(relays = RelayStates(false, false, false, false))
             )
         )
     }
 
     @Test
-    fun `PROBE_WIRING_FAULT hard-locks all actuators OFF and refuses AUTO pumping`() {
-        val faultTelemetry = TelemetryData(
-            levelPercent = 20,
-            probes = ProbeStates(p1 = true, p2 = false, p3 = true, p4 = false),
-            fsmState = FsmState.STATE_IDLE,
-            inValve = true,
-            outValve = true,
-            pump = true,
-            flowLPM = 4.5f,
-            probeFault = true
-        )
-
-        val evaluated = ScadaSafetyEngine.evaluateAutoFsm(faultTelemetry, useFiveProbes = false, nowMs = 999L)
-        assertFalse("IN valve must be forced OFF on probe fault", evaluated.inValve)
-        assertFalse("Pump must be forced OFF on probe fault", evaluated.pump)
-        assertFalse("OUT valve must be forced OFF on probe fault", evaluated.outValve)
-        assertEquals(0f, evaluated.flowLPM, 0.001f)
-        assertTrue("Alarm must sound on probe fault", evaluated.alarm)
-        assertFalse(
-            "RESET must not reconcile while probe fault persists",
-            ScadaSafetyEngine.isCommandReconciled(ScadaCommand.RESET, evaluated, useFiveProbes = false)
-        )
-    }
-
-    @Test
-    fun `offline watchdog and mode lockout block unsafe commands`() {
-        val autoTelemetry = TelemetryData(fsmState = FsmState.STATE_FILLING, inValve = true, pump = false)
-        assertTrue(
-            ScadaSafetyEngine.validateCommand(ScadaCommand.PUMP_ON, autoTelemetry, isOffline = false) is CommandGuardResult.Blocked
-        )
-        assertTrue(
-            ScadaSafetyEngine.validateCommand(ScadaCommand.STOP_ALL, autoTelemetry, isOffline = true) is CommandGuardResult.Blocked
-        )
-    }
-
-    // --- 5. Firebase Cloud Safety: Cache-Safe Watchdog & requestId ACK Filtering ---
-
-    @Test
-    fun `cached Firestore snapshots never reset or clear Offline Watchdog`() {
-        val sample = TelemetryData(
-            levelPercent = 40,
-            probes = ProbeStates.forLevel(40, false),
-            fsmState = FsmState.STATE_FILLING,
-            heartbeatSeq = 10L,
-            bootSessionId = "esp32-boot-1"
+    fun `cached Firestore snapshots never reset the Offline Watchdog while fresh server snapshots do`() {
+        val base = TelemetryData(
+            levelPercent = 54.2f,
+            distanceCm = 62.0f,
+            system = SystemTelemetry(uptimeSec = 100L, timestamp = 1710000100L)
         )
         assertFalse(
-            "Cached Firestore telemetry MUST NEVER advance the Offline Watchdog",
             ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
                 isFromCache = true,
                 previousServerTelemetry = null,
-                incoming = sample
+                incoming = base
             )
-        )
-        assertFalse(
-            "Cached Firestore telemetry with higher heartbeatSeq MUST still be rejected by Watchdog",
-            ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
-                isFromCache = true,
-                previousServerTelemetry = sample,
-                incoming = sample.copy(heartbeatSeq = 11L)
-            )
-        )
-    }
-
-    @Test
-    fun `server Firestore snapshots require fresh heartbeatSeq, reboot session, or changed telemetry`() {
-        val first = TelemetryData(
-            levelPercent = 40,
-            probes = ProbeStates.forLevel(40, false),
-            fsmState = FsmState.STATE_FILLING,
-            heartbeatSeq = 10L,
-            bootSessionId = "esp32-boot-1"
         )
         assertTrue(
-            "First server-confirmed snapshot should clear Offline Watchdog",
             ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
                 isFromCache = false,
                 previousServerTelemetry = null,
-                incoming = first
+                incoming = base
             )
         )
         assertFalse(
-            "Duplicate unchanged server snapshot with same heartbeatSeq must NOT reset watchdog",
             ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
                 isFromCache = false,
-                previousServerTelemetry = first,
-                incoming = first.copy()
+                previousServerTelemetry = base,
+                incoming = base.copy()
             )
         )
         assertTrue(
-            "Incremented heartbeatSeq from ESP32 5s heartbeat must advance watchdog",
             ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
                 isFromCache = false,
-                previousServerTelemetry = first,
-                incoming = first.copy(heartbeatSeq = 11L)
-            )
-        )
-        assertTrue(
-            "Changed bootSessionId (ESP32 reboot) must advance watchdog even if heartbeatSeq reset to 1",
-            ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
-                isFromCache = false,
-                previousServerTelemetry = first,
-                incoming = first.copy(heartbeatSeq = 1L, bootSessionId = "esp32-boot-2")
+                previousServerTelemetry = base,
+                incoming = base.copy(system = base.system.copy(uptimeSec = 102L))
             )
         )
     }
 
+    // --- 6. Local LAN WebSocket URL Normalization & Unified JSON Parser ---
+
     @Test
-    fun `command ACK reconciliation ignores stale or mismatched requestId and accepts exact match`() {
-        assertFalse(
-            "Mismatched requestId ACK must be ignored",
-            ScadaSafetyEngine.shouldProcessCommandAck(
-                pendingRequestId = "cmd-2002",
-                pendingCommand = ScadaCommand.PUMP_ON,
-                ackRequestId = "cmd-1999",
-                ackCommand = ScadaCommand.PUMP_ON
-            )
-        )
-        assertTrue(
-            "Exact requestId ACK must be processed",
-            ScadaSafetyEngine.shouldProcessCommandAck(
-                pendingRequestId = "cmd-2002",
-                pendingCommand = ScadaCommand.PUMP_ON,
-                ackRequestId = "cmd-2002",
-                ackCommand = ScadaCommand.PUMP_ON
-            )
-        )
-        assertFalse(
-            "ACK arriving with no pending command must be ignored",
-            ScadaSafetyEngine.shouldProcessCommandAck(
-                pendingRequestId = null,
-                pendingCommand = null,
-                ackRequestId = "cmd-2002",
-                ackCommand = ScadaCommand.PUMP_ON
-            )
-        )
+    fun `buildWebSocketUrl normalizes ESP32 IP into ws-ip-ws cleanly`() {
+        assertEquals("ws://192.168.1.105/ws", AquaWebSocketClient.buildWebSocketUrl("192.168.1.105", 80))
+        assertEquals("ws://192.168.1.105:8080/ws", AquaWebSocketClient.buildWebSocketUrl("192.168.1.105", 8080))
+        assertEquals("ws://192.168.1.105/ws", AquaWebSocketClient.buildWebSocketUrl("ws://192.168.1.105/ws", 80))
+        assertEquals("wss://tank.local/ws", AquaWebSocketClient.buildWebSocketUrl("wss://tank.local", 443))
     }
 
-    // --- 6. Smart Tank Advisor: Non-Technical Guidance, Safe Actions & Log Humanizer ---
+    @Test
+    fun `TelemetryJsonParser parses nested ESP32 telemetry payload cleanly`() {
+        val json = """
+            {
+              "levelPercent": 64.5,
+              "distanceCm": 49.6,
+              "waterDepthCm": 50.4,
+              "volumeLiters": 322.5,
+              "flowRateLpm": 4.2,
+              "sessionLiters": 11.8,
+              "dailyTotalLiters": 140.0,
+              "mode": "AUTO",
+              "fsmState": "FILLING",
+              "relays": { "inValve": true, "outValve": false, "pump": true, "aux": false },
+              "faults": { "active": false, "code": "NONE", "message": "" },
+              "system": { "rssiDbm": -58, "uptimeSec": 910, "core0LoadPct": 24, "core1LoadPct": 19, "localIp": "192.168.1.105", "oledOnline": true, "timestamp": 1710000900 }
+            }
+        """.trimIndent()
+
+        val parsed = TelemetryJsonParser.parseJsonTelemetry(json, TankCalibration())
+        assertNotNull(parsed)
+        assertEquals(64.5f, parsed!!.levelPercent, 0.01f)
+        assertEquals(49.6f, parsed.distanceCm, 0.01f)
+        assertTrue(parsed.relays.inValve)
+        assertTrue(parsed.relays.pump)
+        assertEquals(FsmState.FILLING, parsed.fsmState)
+        assertEquals(-58, parsed.system.rssiDbm)
+        assertEquals("192.168.1.105", parsed.system.localIp)
+    }
+
+    // --- 7. SmartTankAdvisor Guidance & ETA ---
 
     @Test
-    fun `SmartTankAdvisor guides non-technical users cleanly across auth, faults, and idle top-up`() {
+    fun `SmartTankAdvisor guides auth, dry-run faults, and active filling ETA`() {
+        val cal = TankCalibration(tankCapacityLiters = 500f, autoFillStopPct = 95f)
         val online = WatchdogState(isOffline = false)
-        val idleTank = TelemetryData(
-            levelPercent = 75,
-            probes = ProbeStates.forLevel(75, false),
-            fsmState = FsmState.STATE_IDLE,
-            outValve = true
-        )
 
         val authAdvice = SmartTankAdvisor.evaluate(
-            telemetry = idleTank,
+            telemetry = TelemetryData(),
+            calibration = cal,
             watchdog = WatchdogState(isOffline = true),
             connectionState = ConnectionState.AUTH_REQUIRED,
             transportMode = TransportMode.FIREBASE_CLOUD,
             cloudAuthRequired = true,
-            useFiveProbes = false
+            activeLink = ActiveLinkSource.OFFLINE
         )
-        assertEquals(SmartQuickAction.GOOGLE_SIGN_IN, authAdvice.primaryAction?.action)
-        assertEquals(SmartQuickAction.TRY_DEMO, authAdvice.secondaryAction?.action)
+        assertEquals(SmartQuickAction.GOOGLE_SIGN_IN, authAdvice.primaryAction)
 
-        val idleAdvice = SmartTankAdvisor.evaluate(
-            telemetry = idleTank,
+        val fillingAdvice = SmartTankAdvisor.evaluate(
+            telemetry = TelemetryData(
+                levelPercent = 50f,
+                distanceCm = 61f,
+                volumeLiters = 250f,
+                flowRateLpm = 5.0f,
+                mode = SystemMode.AUTO,
+                fsmState = FsmState.FILLING,
+                relays = RelayStates(inValve = true, pump = true)
+            ),
+            calibration = cal,
             watchdog = online,
             connectionState = ConnectionState.CONNECTED,
             transportMode = TransportMode.FIREBASE_CLOUD,
             cloudAuthRequired = false,
-            useFiveProbes = false
+            activeLink = ActiveLinkSource.CLOUD_SYNC
         )
-        assertEquals(SmartAdvisorTone.HEALTHY, idleAdvice.tone)
-        assertEquals(SmartQuickAction.SAFE_TOP_UP, idleAdvice.primaryAction?.action)
+        assertEquals(SmartAdvisorTone.ACTIVE, fillingAdvice.tone)
+        assertNotNull(fillingAdvice.etaLabel)
 
-        val dryRunAdvice = SmartTankAdvisor.evaluate(
-            telemetry = idleTank.copy(fsmState = FsmState.STATE_DRY_RUN_FAULT, dryRunFault = true),
+        val faultAdvice = SmartTankAdvisor.evaluate(
+            telemetry = TelemetryData(
+                levelPercent = 40f,
+                distanceCm = 68f,
+                fsmState = FsmState.FAULT,
+                faults = FaultStatus(active = true, code = FaultCode.DRY_RUN_FAULT)
+            ),
+            calibration = cal,
             watchdog = online,
             connectionState = ConnectionState.CONNECTED,
             transportMode = TransportMode.FIREBASE_CLOUD,
             cloudAuthRequired = false,
-            useFiveProbes = false
+            activeLink = ActiveLinkSource.CLOUD_SYNC
         )
-        assertEquals(SmartAdvisorTone.CRITICAL, dryRunAdvice.tone)
-        assertEquals(SmartQuickAction.RESET_FAULT, dryRunAdvice.primaryAction?.action)
-        assertTrue("Dry-run guidance must include plain-English checklist steps", dryRunAdvice.checklistSteps.size >= 2)
-    }
-
-    @Test
-    fun `SmartTankAdvisor estimates fill time and translates technical logs to plain English`() {
-        val eta = SmartTankAdvisor.estimateFillMinutes(levelPercent = 40, flowLpm = 5.0f)
-        assertTrue("ETA should report friendly minutes/hours", eta != null && eta.startsWith("Est."))
-        assertEquals(null, SmartTankAdvisor.estimateFillMinutes(levelPercent = 100, flowLpm = 5.0f))
-        assertEquals(null, SmartTankAdvisor.estimateFillMinutes(levelPercent = 40, flowLpm = 0.0f))
-
-        assertTrue(
-            SmartTankAdvisor.humanizeLogMessage("FSM -> STATE_FULL (100%)").contains("100% Full")
-        )
-        assertTrue(
-            SmartTankAdvisor.humanizeLogMessage("BLOCKED [PUMP ON]: IN_VALVE is closed (Dead-Head Guard)").contains("Pump protection")
-        )
+        assertEquals(SmartAdvisorTone.CRITICAL, faultAdvice.tone)
+        assertEquals(SmartQuickAction.RESET_FAULT, faultAdvice.primaryAction)
     }
 }

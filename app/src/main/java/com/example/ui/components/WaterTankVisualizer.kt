@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -11,331 +10,319 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ui.theme.ElectricCyan
-import com.example.ui.theme.ErrorRed
-import com.example.ui.theme.SuccessGreen
-import com.example.ui.theme.TextMuted
+import com.example.data.models.TankCalibration
+import com.example.ui.theme.BloodRed
+import com.example.ui.theme.BloodRedDark
+import com.example.ui.theme.DeepSeaBlue
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.LuminousCyan
+import com.example.ui.theme.ObsidianGlassStrong
 import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WarningAmber
+import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * 3.0 Pure-Black Frameless Liquid Column Visualizer:
- * - Zero harsh outer vessel box borders (whisper-light translucent capsule silhouette on #000000)
- * - Spring-animated fill fraction read strictly inside Canvas draw phase (zero layout recomposition)
- * - Dual-sine wave animation ONLY runs while water is moving (pumpOn || flowLpm > 0.1f)
- * - Pre-allocated reusable Path objects (reset per frame, zero GC allocations)
- * - 3-second full stability progress ring overlay during fullStabilitySec in 1..2
+ * Continuous 0.0–100.0% AJ-SR04T ultrasonic water tank gauge with 60fps dual-wave physics,
+ * spring interpolation (zero ripple jitter), blind-spot danger zone marker, and auto-fill ticks.
  */
 @Composable
 fun WaterTankVisualizer(
-    levelPercent: Int,
-    useFiveProbes: Boolean = false,
-    pumpOn: Boolean = false,
-    flowLpm: Float = 0f,
-    liquidColor: Color = ElectricCyan,
-    isProbeFault: Boolean = false,
-    fullStabilitySec: Int = 0,
-    simpleMode: Boolean = false,
+    levelPercent: Float,
+    volumeLiters: Float,
+    calibration: TankCalibration,
+    isFilling: Boolean,
+    isFault: Boolean,
+    isOffline: Boolean,
+    etaLabel: String? = null,
+    height: Dp = 228.dp,
     modifier: Modifier = Modifier
 ) {
-    val clampedLevel = levelPercent.coerceIn(0, 100)
-
-    val fillFractionState: State<Float> = animateFloatAsState(
-        targetValue = clampedLevel / 100f,
+    val animatedLevel by animateFloatAsState(
+        targetValue = levelPercent.coerceIn(0f, 100f),
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioLowBouncy,
+            dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessLow
         ),
-        label = "tankFillFraction"
+        label = "continuousWaterLevel"
     )
 
-    val stabilityProgressState: State<Float> = animateFloatAsState(
-        targetValue = (fullStabilitySec.coerceIn(0, 3)) / 3f,
-        animationSpec = tween(durationMillis = 350),
-        label = "fullStabilityRing"
+    val infinite = rememberInfiniteTransition(label = "waterWaves")
+    val phasePrimary by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (isFilling) 2100 else 3600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "wavePhasePrimary"
+    )
+    val phaseSecondary by infinite.animateFloat(
+        initialValue = (2.0 * PI).toFloat(),
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (isFilling) 3100 else 5000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "wavePhaseSecondary"
     )
 
-    val animatedLiquidColor by animateColorAsState(
-        targetValue = liquidColor,
-        animationSpec = tween(durationMillis = 300),
-        label = "tankLiquidColor"
-    )
-
-    val isFlowing = pumpOn || flowLpm > 0.1f
-    val wavePhaseState: State<Float> = if (isFlowing) {
-        rememberInfiniteTransition(label = "wave").animateFloat(
-            initialValue = 0f,
-            targetValue = (2f * Math.PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 2200, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "wavePhase"
-        )
-    } else {
-        remember { mutableFloatStateOf(0f) }
+    val topLiquidColor = when {
+        isFault -> BloodRed
+        animatedLevel >= 98f -> WarningAmber
+        else -> LuminousCyan
     }
-
-    val tankPath = remember { Path() }
-    val primaryWavePath = remember { Path() }
-    val secondaryWavePath = remember { Path() }
-    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 7f), 0f) }
-
-    val checkpoints = remember(useFiveProbes) {
-        if (useFiveProbes) listOf(10, 20, 40, 75, 100) else listOf(20, 40, 75, 100)
+    val bottomLiquidColor = when {
+        isFault -> BloodRedDark
+        else -> DeepSeaBlue
     }
 
     Box(
-        modifier = modifier.size(width = 138.dp, height = 212.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .height(height)
+            .alpha(if (isOffline) 0.55f else 1f),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
-            val tankWidth = w * 0.80f
-            val tankHeight = h * 0.92f
-            val left = (w - tankWidth) / 2f
-            val top = (h - tankHeight) / 2f
-            val cornerPx = 28.dp.toPx()
+            val corner = 24.dp.toPx()
 
-            tankPath.reset()
-            tankPath.addRoundRect(
-                RoundRect(
-                    rect = Rect(left, top, left + tankWidth, top + tankHeight),
-                    cornerRadius = CornerRadius(cornerPx)
-                )
-            )
-
-            // Whisper-soft borderless glass vessel silhouette on #000000
-            drawPath(
-                path = tankPath,
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.055f),
-                        Color.White.copy(alpha = 0.025f),
-                        animatedLiquidColor.copy(alpha = 0.06f)
-                    ),
-                    startY = top,
-                    endY = top + tankHeight
-                )
-            )
-
-            val fillFraction = fillFractionState.value.coerceIn(0f, 1f)
-            val wavePhase = wavePhaseState.value
-            val fillY = top + tankHeight * (1f - fillFraction)
-
-            clipPath(tankPath) {
-                if (fillFraction > 0.005f) {
-                    val amplitudePrimary = if (isFlowing) 3.8f else 0f
-                    val amplitudeSecondary = if (isFlowing) 2.4f else 0f
-
-                    if (isFlowing) {
-                        secondaryWavePath.reset()
-                        secondaryWavePath.moveTo(left, fillY)
-                        var x = left
-                        val endX = left + tankWidth
-                        while (x <= endX) {
-                            val relX = x - left
-                            val waveY = fillY + sin(relX * 0.045f - wavePhase + 1.2f) * amplitudeSecondary
-                            secondaryWavePath.lineTo(x, waveY)
-                            x += 6f
-                        }
-                        secondaryWavePath.lineTo(endX, top + tankHeight)
-                        secondaryWavePath.lineTo(left, top + tankHeight)
-                        secondaryWavePath.close()
-                        drawPath(
-                            path = secondaryWavePath,
-                            color = animatedLiquidColor.copy(alpha = 0.28f)
-                        )
-                    }
-
-                    primaryWavePath.reset()
-                    primaryWavePath.moveTo(left, fillY)
-                    if (isFlowing) {
-                        var x = left
-                        val endX = left + tankWidth
-                        while (x <= endX) {
-                            val relX = x - left
-                            val waveY = fillY + sin(relX * 0.06f + wavePhase) * amplitudePrimary
-                            primaryWavePath.lineTo(x, waveY)
-                            x += 5f
-                        }
-                    } else {
-                        primaryWavePath.lineTo(left + tankWidth, fillY)
-                    }
-                    primaryWavePath.lineTo(left + tankWidth, top + tankHeight)
-                    primaryWavePath.lineTo(left, top + tankHeight)
-                    primaryWavePath.close()
-
-                    drawPath(
-                        path = primaryWavePath,
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                animatedLiquidColor.copy(alpha = 0.62f),
-                                animatedLiquidColor.copy(alpha = 0.90f)
-                            ),
-                            startY = fillY,
-                            endY = top + tankHeight
-                        )
-                    )
-
-                    // Luminous liquid meniscus highlight
-                    drawLine(
-                        color = Color.White.copy(alpha = 0.50f),
-                        start = Offset(left + 6.dp.toPx(), fillY),
-                        end = Offset(left + tankWidth - 6.dp.toPx(), fillY),
-                        strokeWidth = 1.25.dp.toPx(),
-                        cap = StrokeCap.Round
-                    )
-                }
-
-                // Subtle internal level guide lines (only in Pro mode for clean Simple look)
-                if (!simpleMode) {
-                    checkpoints.forEach { cp ->
-                        val cpY = top + tankHeight * (1f - cp / 100f)
-                        val isSubmerged = clampedLevel >= cp
-                        val tickColor = when {
-                            cp == 100 && isSubmerged -> SuccessGreen.copy(alpha = 0.8f)
-                            cp <= 20 && !isSubmerged -> ErrorRed.copy(alpha = 0.5f)
-                            isSubmerged -> Color.White.copy(alpha = 0.32f)
-                            else -> Color.White.copy(alpha = 0.12f)
-                        }
-                        drawLine(
-                            color = tickColor,
-                            start = Offset(left + 8.dp.toPx(), cpY),
-                            end = Offset(left + tankWidth - 8.dp.toPx(), cpY),
-                            strokeWidth = 1.dp.toPx(),
-                            pathEffect = dashEffect
-                        )
-                    }
-                }
-            }
-
-            // External probe alignment ticks (Pro mode only — keeps Simple tank ultra-clean)
-            if (!simpleMode) {
-                checkpoints.forEach { cp ->
-                    val cpY = top + tankHeight * (1f - cp / 100f)
-                    val active = clampedLevel >= cp
-                    drawLine(
-                        color = if (active) animatedLiquidColor else Color.White.copy(alpha = 0.18f),
-                        start = Offset(left + tankWidth + 3.dp.toPx(), cpY),
-                        end = Offset(left + tankWidth + 10.dp.toPx(), cpY),
-                        strokeWidth = 2.dp.toPx(),
-                        cap = StrokeCap.Round
-                    )
-                }
-            }
-
-            // Soft glass specular shimmer
+            // Tank vessel background
             drawRoundRect(
-                color = Color.White.copy(alpha = 0.08f),
-                topLeft = Offset(left + 9.dp.toPx(), top + 16.dp.toPx()),
-                size = Size(3.dp.toPx(), tankHeight - 32.dp.toPx()),
-                cornerRadius = CornerRadius(2.dp.toPx())
+                color = ObsidianGlassStrong,
+                topLeft = Offset.Zero,
+                size = Size(w, h),
+                cornerRadius = CornerRadius(corner, corner)
             )
 
-            // Only show fault alert rim when an actual probe wiring fault exists
-            if (isProbeFault) {
+            val clipShape = Path().apply {
+                addRoundRect(
+                    androidx.compose.ui.geometry.RoundRect(
+                        left = 0f,
+                        top = 0f,
+                        right = w,
+                        bottom = h,
+                        cornerRadius = CornerRadius(corner, corner)
+                    )
+                )
+            }
+
+            clipPath(clipShape) {
+                // Top ultrasonic blind-spot safety zone (~14% top band visual cue)
+                val blindZoneHeight = (calibration.blindSpotCm / calibration.tankHeightCm).coerceIn(0.08f, 0.25f) * h
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            BloodRed.copy(alpha = if (isFault) 0.24f else 0.10f),
+                            Color.Transparent
+                        )
+                    ),
+                    topLeft = Offset.Zero,
+                    size = Size(w, blindZoneHeight)
+                )
+
+                // Continuous liquid body mapped across usable tank height below blind spot
+                val usableHeight = (h - blindZoneHeight).coerceAtLeast(h * 0.65f)
+                val waterSurfaceY = h - (animatedLevel / 100f) * usableHeight
+                val waveAmp = if (isFilling) 7.5.dp.toPx() else 4.dp.toPx()
+
+                // Back secondary wave
+                val backPath = Path().apply {
+                    moveTo(0f, h)
+                    val step = 10f
+                    var x = 0f
+                    while (x <= w + step) {
+                        val rad = (x / w) * 2.4f * PI.toFloat() + phaseSecondary
+                        val y = waterSurfaceY + sin(rad) * (waveAmp * 0.72f)
+                        lineTo(x, y)
+                        x += step
+                    }
+                    lineTo(w, h)
+                    close()
+                }
                 drawPath(
-                    path = tankPath,
-                    color = ErrorRed.copy(alpha = 0.75f),
-                    style = Stroke(width = 1.5.dp.toPx())
+                    path = backPath,
+                    color = topLiquidColor.copy(alpha = 0.28f)
+                )
+
+                // Front primary luminous liquid wave
+                val frontPath = Path().apply {
+                    moveTo(0f, h)
+                    val step = 8f
+                    var x = 0f
+                    while (x <= w + step) {
+                        val rad = (x / w) * 2.0f * PI.toFloat() + phasePrimary
+                        val y = waterSurfaceY + sin(rad) * waveAmp
+                        lineTo(x, y)
+                        x += step
+                    }
+                    lineTo(w, h)
+                    close()
+                }
+                drawPath(
+                    path = frontPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            topLiquidColor.copy(alpha = 0.78f),
+                            bottomLiquidColor.copy(alpha = 0.92f)
+                        ),
+                        startY = waterSurfaceY,
+                        endY = h
+                    )
+                )
+
+                // Luminous surface crest highlight
+                val crestPath = Path().apply {
+                    val step = 8f
+                    var x = 0f
+                    var started = false
+                    while (x <= w + step) {
+                        val rad = (x / w) * 2.0f * PI.toFloat() + phasePrimary
+                        val y = waterSurfaceY + sin(rad) * waveAmp
+                        if (!started) {
+                            moveTo(x, y)
+                            started = true
+                        } else {
+                            lineTo(x, y)
+                        }
+                        x += step
+                    }
+                }
+                drawPath(
+                    path = crestPath,
+                    color = Color.White.copy(alpha = 0.45f),
+                    style = Stroke(width = 2.dp.toPx())
+                )
+
+                // Auto-fill Stop & Start dashed guide lines
+                val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                val stopY = h - (calibration.autoFillStopPct / 100f) * usableHeight
+                val startY = h - (calibration.autoFillStartPct / 100f) * usableHeight
+                drawLine(
+                    color = LuminousCyan.copy(alpha = 0.45f),
+                    start = Offset(0f, stopY),
+                    end = Offset(w, stopY),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = dash
+                )
+                drawLine(
+                    color = WarningAmber.copy(alpha = 0.40f),
+                    start = Offset(0f, startY),
+                    end = Offset(w, startY),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = dash
                 )
             }
 
-            // 3-Second Full Stability Check Progress Ring Overlay
-            if (fullStabilitySec in 1..2) {
-                val ringRadius = 44.dp.toPx()
-                val ringTopLeft = Offset(center.x - ringRadius, center.y - ringRadius)
-                val ringSize = Size(ringRadius * 2f, ringRadius * 2f)
-
-                drawArc(
-                    color = WarningAmber.copy(alpha = 0.22f),
-                    startAngle = -90f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = ringTopLeft,
-                    size = ringSize,
-                    style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
-                )
-                drawArc(
-                    color = WarningAmber,
-                    startAngle = -90f,
-                    sweepAngle = 360f * stabilityProgressState.value,
-                    useCenter = false,
-                    topLeft = ringTopLeft,
-                    size = ringSize,
-                    style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
-                )
-            }
+            // Outer glass bezel stroke
+            drawRoundRect(
+                color = if (isFault) BloodRed.copy(alpha = 0.55f) else GlassBorder,
+                topLeft = Offset.Zero,
+                size = Size(w, h),
+                cornerRadius = CornerRadius(corner, corner),
+                style = Stroke(width = 1.2.dp.toPx())
+            )
         }
 
-        // Exact Stepped Level Readout (Crisp Tabular JetBrains Mono)
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = if (isProbeFault) "!" else "$clampedLevel%",
-                style = MaterialTheme.typography.displaySmall,
-                fontSize = if (simpleMode) 44.sp else 36.sp,
-                color = if (isProbeFault) ErrorRed else TextPrimary
-            )
-            Text(
-                text = if (simpleMode) {
-                    when {
-                        isProbeFault -> "CHECK SENSOR"
-                        fullStabilitySec in 1..2 -> "CONFIRMING $fullStabilitySec/3s"
-                        isFlowing -> "FILLING"
-                        clampedLevel >= 100 -> "FULL"
-                        else -> "READY"
-                    }
-                } else {
-                    when {
-                        isProbeFault -> "PROBE FAULT"
-                        fullStabilitySec in 1..2 -> "STABLE $fullStabilitySec/3s"
-                        isFlowing -> "FLOW ACTIVE"
-                        else -> "BC547 STEP"
-                    }
-                },
-                style = MaterialTheme.typography.labelSmall,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.8.sp,
-                color = when {
-                    isProbeFault -> ErrorRed
-                    fullStabilitySec in 1..2 -> WarningAmber
-                    isFlowing -> ElectricCyan
-                    clampedLevel >= 100 && simpleMode -> SuccessGreen
-                    else -> TextMuted
+        // Crisp foreground telemetry overlay
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "AJ-SR04T · BLIND ZONE ${calibration.blindSpotCm.toInt()} CM",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isFault) BloodRed else TextSecondary,
+                    fontSize = 10.sp,
+                    letterSpacing = 0.8.sp
+                )
+                Text(
+                    text = "STOP ${calibration.autoFillStopPct.toInt()}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = LuminousCyan,
+                    fontSize = 10.sp
+                )
+            }
+
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "${"%.1f".format(animatedLevel)}%",
+                    style = MaterialTheme.typography.displayMedium,
+                    fontSize = 52.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = TextPrimary
+                )
+                Text(
+                    text = "${"%.1f".format(volumeLiters)} L / ${calibration.tankCapacityLiters.toInt()} L",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextPrimary.copy(alpha = 0.90f),
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (!etaLabel.isNullOrBlank()) {
+                    Text(
+                        text = etaLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = LuminousCyan,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
                 }
-            )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "AUTO FILL <= ${calibration.autoFillStartPct.toInt()}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = WarningAmber.copy(alpha = 0.9f),
+                    fontSize = 10.sp
+                )
+                Text(
+                    text = if (isOffline) "LAST KNOWN" else "LIVE ULTRASONIC",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    fontSize = 10.sp
+                )
+            }
         }
     }
 }

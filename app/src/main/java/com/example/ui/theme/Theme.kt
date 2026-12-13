@@ -8,28 +8,34 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-private val AquaOledColorScheme = darkColorScheme(
-    primary = AccentBlue,
-    onPrimary = Color.White,
-    secondary = ElectricCyan,
-    onSecondary = OledCanvas,
+private val AquaObsidianColorScheme = darkColorScheme(
+    primary = LuminousCyan,
+    onPrimary = OledCanvas,
+    primaryContainer = DeepSeaBlue,
+    onPrimaryContainer = TextPrimary,
+    secondary = ProPurple,
+    onSecondary = Color.White,
+    secondaryContainer = ProPurpleDark,
+    onSecondaryContainer = TextPrimary,
     tertiary = SuccessGreen,
     onTertiary = OledCanvas,
     background = OledCanvas,
     onBackground = TextPrimary,
-    surface = OledCanvas,
+    surface = ObsidianGlass,
     onSurface = TextPrimary,
-    surfaceVariant = OledPillFill,
+    surfaceVariant = ObsidianGlassStrong,
     onSurfaceVariant = TextSecondary,
-    outline = Color.Transparent,
-    outlineVariant = Color.Transparent,
-    error = ErrorRed,
-    onError = Color.White
+    outline = GlassBorder,
+    outlineVariant = GlassBorder,
+    error = BloodRed,
+    onError = Color.White,
+    errorContainer = BloodRedDark,
+    onErrorContainer = TextPrimary
 )
 
 private val AquaShapes = Shapes(
     small = RoundedCornerShape(14.dp),
-    medium = RoundedCornerShape(18.dp),
+    medium = RoundedCornerShape(20.dp),
     large = RoundedCornerShape(24.dp),
     extraLarge = RoundedCornerShape(999.dp)
 )
@@ -37,7 +43,7 @@ private val AquaShapes = Shapes(
 @Composable
 fun AquaIntelTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = AquaOledColorScheme,
+        colorScheme = AquaObsidianColorScheme,
         typography = AquaTypography,
         shapes = AquaShapes,
         content = content

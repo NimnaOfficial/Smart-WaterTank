@@ -5,9 +5,11 @@ import androidx.compose.runtime.Immutable
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.models.TankCalibration
 import com.example.data.models.TransportMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -21,11 +23,15 @@ data class AppConfig(
     val transportMode: TransportMode = TransportMode.FIREBASE_CLOUD,
     val deviceId: String = "aquaintel_01",
     val esp32AuthUid: String = "",
-    val serverIp: String = "192.168.1.100",
-    val serverPort: Int = 8765,
+    val serverIp: String = "192.168.1.105",
+    val serverPort: Int = 80,
     val simulationMode: Boolean = false,
-    val useFiveProbes: Boolean = false,
-    val isProMode: Boolean = false
+    val isProMode: Boolean = false,
+    val auxRelayLabel: String = "Aux / Spare",
+    val alarmSoundEnabled: Boolean = true,
+    val alarmHapticsEnabled: Boolean = true,
+    val autoFailoverEnabled: Boolean = true,
+    val calibration: TankCalibration = TankCalibration()
 )
 
 class AppPreferencesRepository(private val context: Context) {
@@ -37,9 +43,19 @@ class AppPreferencesRepository(private val context: Context) {
         val SERVER_IP_KEY = stringPreferencesKey("server_ip")
         val SERVER_PORT_KEY = intPreferencesKey("server_port")
         val SIMULATION_MODE_KEY = booleanPreferencesKey("simulation_mode")
-        val USE_FIVE_PROBES_KEY = booleanPreferencesKey("use_five_probes")
         val IS_PRO_MODE_KEY = booleanPreferencesKey("is_pro_mode")
-        const val DEFAULT_PORT = 8765
+        val AUX_RELAY_LABEL_KEY = stringPreferencesKey("aux_relay_label")
+        val ALARM_SOUND_KEY = booleanPreferencesKey("alarm_sound_enabled")
+        val ALARM_HAPTICS_KEY = booleanPreferencesKey("alarm_haptics_enabled")
+        val AUTO_FAILOVER_KEY = booleanPreferencesKey("auto_failover_enabled")
+
+        val CAL_TANK_HEIGHT_KEY = floatPreferencesKey("cal_tank_height_cm")
+        val CAL_BLIND_SPOT_KEY = floatPreferencesKey("cal_blind_spot_cm")
+        val CAL_CAPACITY_KEY = floatPreferencesKey("cal_tank_capacity_liters")
+        val CAL_START_PCT_KEY = floatPreferencesKey("cal_auto_fill_start_pct")
+        val CAL_STOP_PCT_KEY = floatPreferencesKey("cal_auto_fill_stop_pct")
+
+        const val DEFAULT_PORT = 80
         const val DEFAULT_DEVICE_ID = "aquaintel_01"
     }
 
@@ -59,78 +75,89 @@ class AppPreferencesRepository(private val context: Context) {
                 legacySim -> TransportMode.SIMULATOR
                 else -> TransportMode.FIREBASE_CLOUD
             }
+            val calibration = TankCalibration(
+                tankHeightCm = prefs[CAL_TANK_HEIGHT_KEY] ?: 100f,
+                blindSpotCm = prefs[CAL_BLIND_SPOT_KEY] ?: 22f,
+                tankCapacityLiters = prefs[CAL_CAPACITY_KEY] ?: 500f,
+                autoFillStartPct = prefs[CAL_START_PCT_KEY] ?: 30f,
+                autoFillStopPct = prefs[CAL_STOP_PCT_KEY] ?: 95f
+            ).sanitized()
+
             AppConfig(
                 transportMode = resolvedMode,
                 deviceId = (prefs[DEVICE_ID_KEY] ?: DEFAULT_DEVICE_ID).trim().ifEmpty { DEFAULT_DEVICE_ID },
                 esp32AuthUid = (prefs[ESP32_AUTH_UID_KEY] ?: "").trim(),
-                serverIp = prefs[SERVER_IP_KEY] ?: "192.168.1.100",
+                serverIp = (prefs[SERVER_IP_KEY] ?: "192.168.1.105").trim(),
                 serverPort = (prefs[SERVER_PORT_KEY] ?: DEFAULT_PORT).coerceIn(1, 65535),
                 simulationMode = resolvedMode == TransportMode.SIMULATOR,
-                useFiveProbes = prefs[USE_FIVE_PROBES_KEY] ?: false,
-                isProMode = prefs[IS_PRO_MODE_KEY] ?: false
+                isProMode = prefs[IS_PRO_MODE_KEY] ?: false,
+                auxRelayLabel = (prefs[AUX_RELAY_LABEL_KEY] ?: "Aux / Spare").trim().ifEmpty { "Aux / Spare" },
+                alarmSoundEnabled = prefs[ALARM_SOUND_KEY] ?: true,
+                alarmHapticsEnabled = prefs[ALARM_HAPTICS_KEY] ?: true,
+                autoFailoverEnabled = prefs[AUTO_FAILOVER_KEY] ?: true,
+                calibration = calibration
             )
         }
 
     suspend fun updateProMode(enabled: Boolean) {
-        try {
-            context.dataStore.edit { it[IS_PRO_MODE_KEY] = enabled }
-        } catch (_: IOException) {
-            // Silently fail
-        }
+        runCatching { context.dataStore.edit { it[IS_PRO_MODE_KEY] = enabled } }
     }
 
     suspend fun updateTransportMode(mode: TransportMode) {
-        try {
+        runCatching {
             context.dataStore.edit {
                 it[TRANSPORT_MODE_KEY] = mode.wireName
                 it[SIMULATION_MODE_KEY] = (mode == TransportMode.SIMULATOR)
             }
-        } catch (_: IOException) {
-            // Silently fail — preference will use default next read
         }
     }
 
     suspend fun updateDeviceId(deviceId: String) {
         val clean = deviceId.trim().ifEmpty { DEFAULT_DEVICE_ID }
-        try {
-            context.dataStore.edit {
-                it[DEVICE_ID_KEY] = clean
-            }
-        } catch (_: IOException) {
-            // Silently fail
-        }
+        runCatching { context.dataStore.edit { it[DEVICE_ID_KEY] = clean } }
     }
 
     suspend fun updateEsp32AuthUid(uid: String) {
-        try {
-            context.dataStore.edit {
-                it[ESP32_AUTH_UID_KEY] = uid.trim()
-            }
-        } catch (_: IOException) {
-            // Silently fail
-        }
+        runCatching { context.dataStore.edit { it[ESP32_AUTH_UID_KEY] = uid.trim() } }
     }
 
     suspend fun updateServerEndpoint(ip: String, port: Int) {
-        try {
+        runCatching {
             context.dataStore.edit {
-                it[SERVER_IP_KEY] = ip
+                it[SERVER_IP_KEY] = ip.trim()
                 it[SERVER_PORT_KEY] = port.coerceIn(1, 65535)
             }
-        } catch (_: IOException) {
-            // Silently fail — preference will use default next read
         }
     }
 
-    suspend fun updateSimulationMode(enabled: Boolean) {
-        updateTransportMode(if (enabled) TransportMode.SIMULATOR else TransportMode.FIREBASE_CLOUD)
+    suspend fun updateAuxRelayLabel(label: String) {
+        val clean = label.trim().take(24).ifEmpty { "Aux / Spare" }
+        runCatching { context.dataStore.edit { it[AUX_RELAY_LABEL_KEY] = clean } }
     }
 
-    suspend fun updateUseFiveProbes(enabled: Boolean) {
-        try {
-            context.dataStore.edit { it[USE_FIVE_PROBES_KEY] = enabled }
-        } catch (_: IOException) {
-            // Silently fail — preference will use default next read
+    suspend fun updateAlarmPreferences(soundEnabled: Boolean, hapticsEnabled: Boolean) {
+        runCatching {
+            context.dataStore.edit {
+                it[ALARM_SOUND_KEY] = soundEnabled
+                it[ALARM_HAPTICS_KEY] = hapticsEnabled
+            }
+        }
+    }
+
+    suspend fun updateAutoFailover(enabled: Boolean) {
+        runCatching { context.dataStore.edit { it[AUTO_FAILOVER_KEY] = enabled } }
+    }
+
+    suspend fun updateCalibration(calibration: TankCalibration) {
+        val safe = calibration.sanitized()
+        runCatching {
+            context.dataStore.edit {
+                it[CAL_TANK_HEIGHT_KEY] = safe.tankHeightCm
+                it[CAL_BLIND_SPOT_KEY] = safe.blindSpotCm
+                it[CAL_CAPACITY_KEY] = safe.tankCapacityLiters
+                it[CAL_START_PCT_KEY] = safe.autoFillStartPct
+                it[CAL_STOP_PCT_KEY] = safe.autoFillStopPct
+            }
         }
     }
 }

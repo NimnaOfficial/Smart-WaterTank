@@ -2,7 +2,7 @@
   "entities": {
     "DeviceRegistry": {
       "title": "DeviceRegistry",
-      "description": "Parent ownership and ESP32 authorization registry for an AquaIntel IoT v13.0 controller.",
+      "description": "Parent ownership and ESP32 Multi-UID authorization registry for an AquaIntel IoT v13.0 controller.",
       "type": "object",
       "properties": {
         "ownerUid": {
@@ -11,7 +11,7 @@
         },
         "authorizedUids": {
           "type": "array",
-          "description": "Bounded list (max 10) of Firebase Auth UIDs permitted to access live telemetry/commands (ownerUid + ESP32 firmware Auth UID)."
+          "description": "Bounded list (1..10) of Firebase Auth UIDs permitted to access live telemetry, calibration, and commands (ownerUid + ESP32 firmware Auth UID)."
         },
         "deviceName": {
           "type": "string",
@@ -32,56 +32,59 @@
     },
     "LiveTelemetry": {
       "title": "LiveTelemetry",
-      "description": "Quota-safe flat document mirroring ESP32 Core 1 BC547 probe telemetry and actuator states.",
+      "description": "Unified ESP32 v13.0 AJ-SR04T ultrasonic, YF-S201 flow, 4-channel active-LOW relay, fault, and dual-core system telemetry document.",
       "type": "object",
       "properties": {
         "levelPercent": {
-          "type": "integer",
-          "description": "Stepped BC547 conductive probe water level (0, 10, 20, 40, 75, or 100)."
-        },
-        "probes": {
-          "type": "object",
-          "description": "Map of p0 (nullable bool), p1, p2, p3, p4 conductive probe states."
-        },
-        "flowLPM": {
           "type": "number",
-          "description": "YF-S201 flow rate in liters per minute."
+          "description": "Continuous ultrasonic water level percentage (0.0 to 100.0)."
         },
-        "totalLiters": {
+        "distanceCm": {
           "type": "number",
-          "description": "Cumulative liters pumped."
+          "description": "Raw AJ-SR04T sensor-to-water-surface distance in centimeters."
         },
-        "pulses": {
-          "type": "integer",
-          "description": "Raw YF-S201 Hall-effect pulse count (450 pulses/L)."
+        "waterDepthCm": {
+          "type": "number",
+          "description": "Calculated water column depth in centimeters."
+        },
+        "volumeLiters": {
+          "type": "number",
+          "description": "Calculated current tank water volume in liters."
+        },
+        "flowRateLpm": {
+          "type": "number",
+          "description": "YF-S201 Hall-effect live flow rate in liters per minute (GPIO 13)."
+        },
+        "sessionLiters": {
+          "type": "number",
+          "description": "Liters transferred during the current fill or drain cycle."
+        },
+        "dailyTotalLiters": {
+          "type": "number",
+          "description": "Cumulative liters transferred during the current day."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["AUTO", "MANUAL", "SAFE_LOCK"],
+          "description": "ESP32 controller operating mode."
         },
         "fsmState": {
           "type": "string",
-          "enum": [
-            "STATE_BOOT",
-            "STATE_IDLE",
-            "STATE_FILLING",
-            "STATE_THROTTLING",
-            "STATE_FULL",
-            "STATE_CRITICAL_LOW",
-            "STATE_DRY_RUN_FAULT",
-            "STATE_MANUAL_OVERRIDE"
-          ],
-          "description": "ESP32 Core 1 FreeRTOS 8-state FSM wire name."
+          "enum": ["IDLE", "FILLING", "DRAINING", "FULL", "FAULT", "OFFLINE"],
+          "description": "ESP32 Core 1 finite state machine state."
         },
-        "inValve": { "type": "boolean" },
-        "outValve": { "type": "boolean" },
-        "pump": { "type": "boolean" },
-        "alarm": { "type": "boolean" },
-        "probeFault": { "type": "boolean" },
-        "dryRunFault": { "type": "boolean" },
-        "fullStabilitySec": { "type": "integer" },
-        "dryRunSec": { "type": "integer" },
-        "oledLines": { "type": "array" },
-        "bootSessionId": { "type": "string" },
-        "deviceIp": { "type": "string" },
-        "heartbeatSeq": { "type": "integer" },
-        "uptimeMs": { "type": "integer" },
+        "relays": {
+          "type": "object",
+          "description": "Active-LOW 4-channel relay states: inValve (GPIO 26), outValve (GPIO 27), pump (GPIO 4), aux (GPIO 15)."
+        },
+        "faults": {
+          "type": "object",
+          "description": "Active fault object: active (bool), code (NONE | DRY_RUN_FAULT | ULTRASONIC_BLIND_SPOT | ULTRASONIC_TIMEOUT | OVERFLOW_RISK), message (string)."
+        },
+        "system": {
+          "type": "object",
+          "description": "ESP32 dual-core diagnostics: rssiDbm, uptimeSec, core0LoadPct, core1LoadPct, localIp, oledOnline, timestamp."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -90,55 +93,44 @@
       },
       "required": [
         "levelPercent",
-        "probes",
-        "flowLPM",
-        "totalLiters",
-        "pulses",
+        "distanceCm",
+        "waterDepthCm",
+        "volumeLiters",
+        "flowRateLpm",
+        "sessionLiters",
+        "dailyTotalLiters",
+        "mode",
         "fsmState",
-        "inValve",
-        "outValve",
-        "pump",
-        "alarm",
-        "probeFault",
-        "dryRunFault",
-        "fullStabilitySec",
-        "dryRunSec",
-        "oledLines",
-        "bootSessionId",
-        "deviceIp",
-        "heartbeatSeq",
-        "uptimeMs",
+        "relays",
+        "faults",
+        "system",
         "updatedAt"
       ]
     },
     "ScadaCommandDoc": {
       "title": "ScadaCommandDoc",
-      "description": "Single reboot-safe command queue document dispatched from Android to ESP32 Core 0.",
+      "description": "Unified ESP32 v13.0 command document with UUID cmdId, mode, relays map, emergencyStop, resetFault, and calibration payload.",
       "type": "object",
       "properties": {
-        "command": {
+        "cmdId": { "type": "string" },
+        "mode": {
           "type": "string",
-          "enum": [
-            "IN OPEN",
-            "IN CLOSE",
-            "OUT OPEN",
-            "OUT CLOSE",
-            "PUMP ON",
-            "PUMP OFF",
-            "ALARM ON",
-            "ALARM OFF",
-            "OVERRIDE ON",
-            "AUTO",
-            "RESET",
-            "STOP ALL"
-          ]
+          "enum": ["AUTO", "MANUAL"]
         },
-        "requestId": { "type": "string" },
+        "relays": {
+          "type": "object",
+          "description": "Desired relay states: inValve, outValve, pump, aux."
+        },
+        "emergencyStop": { "type": "boolean" },
+        "resetFault": { "type": "boolean" },
+        "calibration": {
+          "type": "object",
+          "description": "Tank & AJ-SR04T ultrasonic calibration parameters."
+        },
         "status": {
           "type": "string",
           "enum": ["PENDING", "EXECUTED", "REJECTED"]
         },
-        "targetSessionId": { "type": "string" },
         "issuedBy": { "type": "string" },
         "createdAt": {
           "type": "string",
@@ -151,74 +143,67 @@
           "description": "Server timestamp set via FieldValue.serverTimestamp()."
         }
       },
-      "required": ["command", "requestId", "status", "targetSessionId", "issuedBy", "createdAt", "updatedAt"]
+      "required": [
+        "cmdId",
+        "mode",
+        "relays",
+        "emergencyStop",
+        "resetFault",
+        "calibration",
+        "status",
+        "issuedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     },
-    "CommandAckDoc": {
-      "title": "CommandAckDoc",
-      "description": "Single command acknowledgment document written by ESP32 Core 0 after processing live/command.",
+    "TankCalibrationDoc": {
+      "title": "TankCalibrationDoc",
+      "description": "Authoritative Tank & AJ-SR04T Ultrasonic calibration persisted in Firestore and synced to ESP32.",
       "type": "object",
       "properties": {
-        "requestId": { "type": "string" },
-        "command": {
-          "type": "string",
-          "enum": [
-            "IN OPEN",
-            "IN CLOSE",
-            "OUT OPEN",
-            "OUT CLOSE",
-            "PUMP ON",
-            "PUMP OFF",
-            "ALARM ON",
-            "ALARM OFF",
-            "OVERRIDE ON",
-            "AUTO",
-            "RESET",
-            "STOP ALL"
-          ]
-        },
-        "accepted": { "type": "boolean" },
-        "reason": { "type": "string" },
-        "fsmState": {
-          "type": "string",
-          "enum": [
-            "STATE_BOOT",
-            "STATE_IDLE",
-            "STATE_FILLING",
-            "STATE_THROTTLING",
-            "STATE_FULL",
-            "STATE_CRITICAL_LOW",
-            "STATE_DRY_RUN_FAULT",
-            "STATE_MANUAL_OVERRIDE"
-          ]
-        },
-        "processedAt": {
+        "tankHeightCm": { "type": "number" },
+        "blindSpotCm": { "type": "number" },
+        "tankCapacityLiters": { "type": "number" },
+        "autoFillStartPct": { "type": "number" },
+        "autoFillStopPct": { "type": "number" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": {
           "type": "string",
           "format": "date-time",
           "description": "Server timestamp set via FieldValue.serverTimestamp()."
         }
       },
-      "required": ["requestId", "command", "accepted", "reason", "fsmState", "processedAt"]
+      "required": [
+        "tankHeightCm",
+        "blindSpotCm",
+        "tankCapacityLiters",
+        "autoFillStartPct",
+        "autoFillStopPct",
+        "updatedBy",
+        "updatedAt"
+      ]
     },
     "CriticalSafetyEvent": {
       "title": "CriticalSafetyEvent",
-      "description": "Immutable cloud audit record for critical safety incidents (Dry-Run, Probe Fault, Critical Low, STOP ALL, RESET).",
+      "description": "Immutable cloud audit record for critical safety faults, emergency stops, and calibration updates.",
       "type": "object",
       "properties": {
         "eventType": {
           "type": "string",
           "enum": [
-            "STATE_DRY_RUN_FAULT",
-            "PROBE_WIRING_FAULT",
-            "STATE_CRITICAL_LOW",
-            "STOP ALL",
-            "RESET"
+            "DRY_RUN_FAULT",
+            "ULTRASONIC_BLIND_SPOT",
+            "ULTRASONIC_TIMEOUT",
+            "OVERFLOW_RISK",
+            "EMERGENCY_STOP",
+            "RESET_FAULT",
+            "CALIBRATION_UPDATE"
           ]
         },
         "message": { "type": "string" },
         "fsmState": { "type": "string" },
-        "levelPercent": { "type": "integer" },
-        "flowLPM": { "type": "number" },
-        "bootSessionId": { "type": "string" },
+        "levelPercent": { "type": "number" },
+        "flowRateLpm": { "type": "number" },
         "issuedBy": { "type": "string" },
         "authorizedUids": { "type": "array" },
         "createdAt": {
@@ -232,8 +217,7 @@
         "message",
         "fsmState",
         "levelPercent",
-        "flowLPM",
-        "bootSessionId",
+        "flowRateLpm",
         "issuedBy",
         "authorizedUids",
         "createdAt"
@@ -243,23 +227,23 @@
   "firestore": {
     "/devices/{deviceId}": {
       "schema": { "$ref": "#/entities/DeviceRegistry" },
-      "description": "Device ownership and authorized UID allowlist (Google operator + ESP32 firmware UID)."
+      "description": "Device ownership and Multi-UID authorization allowlist (Google operator + ESP32 firmware UID)."
     },
     "/devices/{deviceId}/live/telemetry": {
       "schema": { "$ref": "#/entities/LiveTelemetry" },
-      "description": "Flat live telemetry snapshot updated by ESP32 every 5s (or Cloud Loopback QA test)."
+      "description": "Live AJ-SR04T ultrasonic, YF-S201 flow, relay, fault, and dual-core ESP32 telemetry snapshot."
     },
     "/devices/{deviceId}/live/command": {
       "schema": { "$ref": "#/entities/ScadaCommandDoc" },
-      "description": "Single reboot-safe command slot polled/streamed by ESP32 Core 0."
+      "description": "Single hardware-ACK command document containing cmdId, mode, relays, emergencyStop, resetFault, and calibration."
     },
-    "/devices/{deviceId}/live/command_ack": {
-      "schema": { "$ref": "#/entities/CommandAckDoc" },
-      "description": "Single command ACK slot reconciled by requestId in the Android app."
+    "/devices/{deviceId}/live/calibration": {
+      "schema": { "$ref": "#/entities/TankCalibrationDoc" },
+      "description": "Persistent Tank & AJ-SR04T ultrasonic calibration synced between Android app and ESP32."
     },
     "/devices/{deviceId}/events/{eventId}": {
       "schema": { "$ref": "#/entities/CriticalSafetyEvent" },
-      "description": "Immutable cloud audit trail for critical safety faults and master emergency commands."
+      "description": "Immutable cloud audit trail for critical safety faults and master actions."
     }
   }
 }

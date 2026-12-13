@@ -2,6 +2,7 @@ package com.example.data.models
 
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import kotlin.math.abs
 
 private const val TAG_TELEMETRY = "AquaTelemetry"
 
@@ -9,9 +10,9 @@ enum class TransportMode(
     val wireName: String,
     val shortLabel: String
 ) {
-    FIREBASE_CLOUD("FIREBASE_CLOUD", "Cloud"),
+    FIREBASE_CLOUD("FIREBASE_CLOUD", "Cloud Sync"),
     LOCAL_WEBSOCKET("LOCAL_WEBSOCKET", "Local LAN"),
-    SIMULATOR("SIMULATOR", "Simulator");
+    SIMULATOR("SIMULATOR", "Bench Sim");
 
     companion object {
         fun fromWire(raw: String?): TransportMode {
@@ -22,260 +23,334 @@ enum class TransportMode(
     }
 }
 
+enum class ActiveLinkSource(val badgeLabel: String) {
+    CLOUD_SYNC("CLOUD SYNC"),
+    LOCAL_LAN("LOCAL LAN"),
+    SIMULATOR("BENCH SIM"),
+    OFFLINE("OFFLINE")
+}
+
+enum class SystemMode(
+    val wireName: String,
+    val label: String
+) {
+    AUTO("AUTO", "Auto"),
+    MANUAL("MANUAL", "Manual"),
+    SAFE_LOCK("SAFE_LOCK", "Safe Lock");
+
+    companion object {
+        fun fromWire(raw: String?): SystemMode {
+            if (raw.isNullOrBlank()) return AUTO
+            val normalized = raw.trim().uppercase()
+            return entries.firstOrNull { it.wireName == normalized } ?: AUTO
+        }
+    }
+}
+
 enum class FsmState(
     val wireName: String,
     val shortLabel: String,
     val description: String
 ) {
-    STATE_BOOT(
-        wireName = "STATE_BOOT",
-        shortLabel = "BOOT",
-        description = "Core 1 initializing relays & BC547 probe array"
-    ),
-    STATE_IDLE(
-        wireName = "STATE_IDLE",
-        shortLabel = "IDLE",
-        description = "Nominal reserve standby — monitoring probes"
-    ),
-    STATE_FILLING(
-        wireName = "STATE_FILLING",
-        shortLabel = "FILLING",
-        description = "Auto-fill active (started ≤40%, target 100%)"
-    ),
-    STATE_THROTTLING(
-        wireName = "STATE_THROTTLING",
-        shortLabel = "THROTTLING",
-        description = "Regulating supply flow & stabilizing near full"
-    ),
-    STATE_FULL(
-        wireName = "STATE_FULL",
-        shortLabel = "FULL",
-        description = "100% probe stable (3s) — inlet & pump shut off"
-    ),
-    STATE_CRITICAL_LOW(
-        wireName = "STATE_CRITICAL_LOW",
-        shortLabel = "CRITICAL LOW",
-        description = "Below 20% threshold — OUT valve locked closed"
-    ),
-    STATE_DRY_RUN_FAULT(
-        wireName = "STATE_DRY_RUN_FAULT",
-        shortLabel = "DRY-RUN FAULT",
-        description = "Pump ran >60s with flow <0.1 L/min — RESET required"
-    ),
-    STATE_MANUAL_OVERRIDE(
-        wireName = "STATE_MANUAL_OVERRIDE",
-        shortLabel = "MANUAL OVERRIDE",
-        description = "Direct SCADA actuator control unlocked"
-    );
+    IDLE("IDLE", "IDLE", "Tank monitoring in automatic standby"),
+    FILLING("FILLING", "FILLING", "Inlet valve and 12V pump actively filling tank"),
+    DRAINING("DRAINING", "DRAINING", "Outlet distribution active"),
+    FULL("FULL", "FULL", "Tank reached target stop threshold"),
+    FAULT("FAULT", "FAULT", "Safety interlock tripped — operator attention required"),
+    OFFLINE("OFFLINE", "OFFLINE", "Hardware link lost — controls locked in safe state");
 
     companion object {
         fun fromWire(raw: String?): FsmState {
-            if (raw.isNullOrBlank()) return STATE_IDLE
-            val normalized = raw.trim().uppercase()
-            val matched = entries.firstOrNull {
-                it.wireName == normalized || it.shortLabel == normalized
+            if (raw.isNullOrBlank()) return IDLE
+            val normalized = raw.trim().uppercase().removePrefix("STATE_")
+            return entries.firstOrNull { it.wireName == normalized } ?: run {
+                runCatching { Log.w(TAG_TELEMETRY, "Unknown fsmState '$raw' -> IDLE") }
+                IDLE
             }
-            if (matched == null) {
-                runCatching {
-                    Log.w(TAG_TELEMETRY, "Unrecognized fsmState '$raw' from ESP32 — falling back to STATE_IDLE")
-                }
-                return STATE_IDLE
-            }
-            return matched
         }
     }
 }
 
-object ScadaCommand {
-    // Master Controls (Always accessible when ESP32 is online)
-    const val AUTO = "AUTO"
-    const val OVERRIDE_ON = "OVERRIDE ON"
-    const val STOP_ALL = "STOP ALL"
-    const val RESET = "RESET"
+enum class FaultCode(
+    val wireName: String,
+    val title: String,
+    val defaultMessage: String
+) {
+    NONE("NONE", "System Nominal", ""),
+    DRY_RUN_FAULT(
+        "DRY_RUN_FAULT",
+        "Dry-Run Pump Lockout",
+        "Pump (IN3) ran with flow < 0.2 L/min for over 5 seconds. Inspect supply before resetting."
+    ),
+    ULTRASONIC_BLIND_SPOT(
+        "ULTRASONIC_BLIND_SPOT",
+        "Ultrasonic Blind-Spot Alert",
+        "Water surface entered the < 22 cm AJ-SR04T blind zone — high overflow danger."
+    ),
+    ULTRASONIC_TIMEOUT(
+        "ULTRASONIC_TIMEOUT",
+        "Ultrasonic Echo Timeout",
+        "AJ-SR04T returned 0 cm or invalid echo. Check waterproof probe wiring and clearance."
+    ),
+    OVERFLOW_RISK(
+        "OVERFLOW_RISK",
+        "Overflow Risk Detected",
+        "Tank exceeded safe high-water limit (>= 98%). Pump has been locked out."
+    );
 
-    // Manual Override Controls (Locked unless confirmed in STATE_MANUAL_OVERRIDE)
-    const val IN_OPEN = "IN OPEN"
-    const val IN_CLOSE = "IN CLOSE"
-    const val OUT_OPEN = "OUT OPEN"
-    const val OUT_CLOSE = "OUT CLOSE"
-    const val PUMP_ON = "PUMP ON"
-    const val PUMP_OFF = "PUMP OFF"
-    const val ALARM_ON = "ALARM ON"
-    const val ALARM_OFF = "ALARM OFF"
+    companion object {
+        fun fromWire(raw: String?): FaultCode {
+            if (raw.isNullOrBlank()) return NONE
+            val normalized = raw.trim().uppercase()
+            return entries.firstOrNull { it.wireName == normalized } ?: NONE
+        }
+    }
+}
 
-    private val manualOnlySet = setOf(
-        IN_OPEN, IN_CLOSE,
-        OUT_OPEN, OUT_CLOSE,
-        PUMP_ON, PUMP_OFF,
-        ALARM_ON, ALARM_OFF
-    )
+enum class RelayChannel(
+    val id: String,
+    val gpioLabel: String,
+    val channelLabel: String,
+    val defaultTitle: String
+) {
+    IN_VALVE("inValve", "GPIO 26", "IN1", "Inlet Valve"),
+    OUT_VALVE("outValve", "GPIO 27", "IN2", "Outlet Valve"),
+    PUMP("pump", "GPIO 4", "IN3", "12V Water Pump"),
+    AUX("aux", "GPIO 15", "IN4", "Aux / Spare Relay")
+}
 
-    fun isManualOnly(command: String): Boolean = command in manualOnlySet
+enum class PendingControlKey {
+    MODE_AUTO,
+    MODE_MANUAL,
+    IN_VALVE,
+    OUT_VALVE,
+    PUMP,
+    AUX,
+    EMERGENCY_STOP,
+    RESET_FAULT,
+    CALIBRATION
 }
 
 @Immutable
-data class ProbeChannel(
-    val id: String,
-    val label: String,
-    val gpioLabel: String,
-    val thresholdPct: Int,
-    val isWet: Boolean,
-    val isFault: Boolean,
-    val isReported: Boolean = true
+data class RelayStates(
+    val inValve: Boolean = false,  // GPIO 26 (IN1)
+    val outValve: Boolean = false, // GPIO 27 (IN2)
+    val pump: Boolean = false,     // GPIO 4  (IN3)
+    val aux: Boolean = false       // GPIO 15 (IN4)
+) {
+    fun isOn(channel: RelayChannel): Boolean = when (channel) {
+        RelayChannel.IN_VALVE -> inValve
+        RelayChannel.OUT_VALVE -> outValve
+        RelayChannel.PUMP -> pump
+        RelayChannel.AUX -> aux
+    }
+
+    fun withChannel(channel: RelayChannel, enabled: Boolean): RelayStates = when (channel) {
+        RelayChannel.IN_VALVE -> copy(inValve = enabled)
+        RelayChannel.OUT_VALVE -> copy(outValve = enabled)
+        RelayChannel.PUMP -> copy(pump = enabled)
+        RelayChannel.AUX -> copy(aux = enabled)
+    }
+
+    fun allOff(): RelayStates = RelayStates(false, false, false, false)
+
+    fun toFirestoreMap(): Map<String, Any> = mapOf(
+        "inValve" to inValve,
+        "outValve" to outValve,
+        "pump" to pump,
+        "aux" to aux
+    )
+}
+
+@Immutable
+data class FaultStatus(
+    val active: Boolean = false,
+    val code: FaultCode = FaultCode.NONE,
+    val message: String = ""
+) {
+    fun displayMessage(): String = message.ifBlank { code.defaultMessage }
+
+    fun toFirestoreMap(): Map<String, Any> = mapOf(
+        "active" to active,
+        "code" to code.wireName,
+        "message" to message.take(200)
+    )
+}
+
+@Immutable
+data class SystemTelemetry(
+    val rssiDbm: Int = -60,
+    val uptimeSec: Long = 0L,
+    val core0LoadPct: Int = 0,
+    val core1LoadPct: Int = 0,
+    val localIp: String = "",
+    val oledOnline: Boolean = true,
+    val timestamp: Long = 0L
+) {
+    fun toFirestoreMap(): Map<String, Any> = mapOf(
+        "rssiDbm" to rssiDbm.coerceIn(-120, 0),
+        "uptimeSec" to uptimeSec.coerceAtLeast(0L),
+        "core0LoadPct" to core0LoadPct.coerceIn(0, 100),
+        "core1LoadPct" to core1LoadPct.coerceIn(0, 100),
+        "localIp" to localIp.take(64),
+        "oledOnline" to oledOnline,
+        "timestamp" to timestamp.coerceAtLeast(0L)
+    )
+}
+
+@Immutable
+data class TankCalibration(
+    val tankHeightCm: Float = 100f,
+    val blindSpotCm: Float = 22f,
+    val tankCapacityLiters: Float = 500f,
+    val autoFillStartPct: Float = 30f,
+    val autoFillStopPct: Float = 95f
+) {
+    val usableColumnCm: Float
+        get() = (tankHeightCm - blindSpotCm).coerceAtLeast(1f)
+
+    fun validate(): String? {
+        if (tankHeightCm < 25f || tankHeightCm > 1000f) return "Tank height must be 25–1000 cm"
+        if (blindSpotCm < 10f || blindSpotCm > 100f) return "Blind spot must be 10–100 cm"
+        if (tankHeightCm <= blindSpotCm) return "Tank height must exceed ultrasonic blind spot"
+        if (tankCapacityLiters < 10f || tankCapacityLiters > 100000f) return "Capacity must be 10–100,000 L"
+        if (autoFillStartPct < 5f || autoFillStartPct > 90f) return "Auto-fill start must be 5%–90%"
+        if (autoFillStopPct < 20f || autoFillStopPct > 99f) return "Auto-fill stop must be 20%–99%"
+        if (autoFillStartPct >= autoFillStopPct) return "Auto-fill start % must be below stop %"
+        return null
+    }
+
+    fun sanitized(): TankCalibration {
+        val h = tankHeightCm.coerceIn(25f, 1000f)
+        val b = blindSpotCm.coerceIn(10f, (h - 5f).coerceAtLeast(10f).coerceAtMost(100f))
+        val cap = tankCapacityLiters.coerceIn(10f, 100000f)
+        val stop = autoFillStopPct.coerceIn(20f, 99f)
+        val start = autoFillStartPct.coerceIn(5f, (stop - 5f).coerceAtLeast(5f).coerceAtMost(90f))
+        return TankCalibration(h, b, cap, start, stop)
+    }
+
+    fun computeWaterDepthCm(distanceCm: Float): Float {
+        if (distanceCm <= 0f) return 0f
+        return (tankHeightCm - distanceCm).coerceIn(0f, tankHeightCm)
+    }
+
+    fun computeLevelPercent(distanceCm: Float): Float {
+        if (distanceCm <= 0f) return 0f
+        val depth = (tankHeightCm - distanceCm).coerceIn(0f, usableColumnCm)
+        return ((depth / usableColumnCm) * 100f).coerceIn(0f, 100f)
+    }
+
+    fun computeDistanceForLevel(levelPct: Float): Float {
+        val clamped = levelPct.coerceIn(0f, 100f)
+        val depth = (clamped / 100f) * usableColumnCm
+        return (tankHeightCm - depth).coerceIn(blindSpotCm, tankHeightCm)
+    }
+
+    fun computeVolumeLiters(levelPct: Float): Float {
+        return ((levelPct.coerceIn(0f, 100f) / 100f) * tankCapacityLiters)
+    }
+
+    fun toFirestoreMap(): Map<String, Any> {
+        val safe = sanitized()
+        return mapOf(
+            "tankHeightCm" to safe.tankHeightCm.toDouble(),
+            "blindSpotCm" to safe.blindSpotCm.toDouble(),
+            "tankCapacityLiters" to safe.tankCapacityLiters.toDouble(),
+            "autoFillStartPct" to safe.autoFillStartPct.toDouble(),
+            "autoFillStopPct" to safe.autoFillStopPct.toDouble()
+        )
+    }
+}
+
+@Immutable
+data class ScadaCommandPayload(
+    val cmdId: String,
+    val mode: SystemMode, // AUTO or MANUAL
+    val relays: RelayStates,
+    val emergencyStop: Boolean = false,
+    val resetFault: Boolean = false,
+    val calibration: TankCalibration = TankCalibration()
 )
 
 @Immutable
-data class ProbeStates(
-    val p0: Boolean? = null, // Optional 5th probe (GPIO 34, 10% Critical Low)
-    val p1: Boolean = false, // GPIO 32, 20% Critical / Low
-    val p2: Boolean = false, // GPIO 33, 40% Auto-Fill Start
-    val p3: Boolean = false, // GPIO 14, 75% Nominal Healthy
-    val p4: Boolean = false  // GPIO 5,  100% Tank Full
-) {
-    /**
-     * Returns probe channels ordered from lowest to highest level.
-     * - When useFiveProbes == true and p0 == null, P0 is emitted with isReported = false ("N/A")
-     *   and excluded from impossible wet-above-dry checks so missing hardware never fabricates a reading.
-     * - Flags any reported dry probe sitting below a reported wet higher probe (and the upper wet probe)
-     *   as a physical wiring/sensor fault.
-     */
-    fun orderedChannels(useFiveProbes: Boolean): List<ProbeChannel> {
-        val raw = buildList {
-            if (useFiveProbes) {
-                if (p0 != null) {
-                    add(ProbeChannel("P0", "10%", "GPIO 34", 10, isWet = p0, isFault = false, isReported = true))
-                } else {
-                    add(ProbeChannel("P0", "10%", "GPIO 34", 10, isWet = false, isFault = false, isReported = false))
-                }
-            }
-            add(ProbeChannel("P1", "20%", "GPIO 32", 20, isWet = p1, isFault = false, isReported = true))
-            add(ProbeChannel("P2", "40%", "GPIO 33", 40, isWet = p2, isFault = false, isReported = true))
-            add(ProbeChannel("P3", "75%", "GPIO 14", 75, isWet = p3, isFault = false, isReported = true))
-            add(ProbeChannel("P4", "100%", "GPIO 5", 100, isWet = p4, isFault = false, isReported = true))
-        }
-
-        // Check impossible wet-above-dry anomalies only across reported channels
-        val faultIndices = mutableSetOf<Int>()
-        for (i in raw.indices) {
-            if (!raw[i].isReported) continue
-            if (!raw[i].isWet) {
-                for (j in (i + 1) until raw.size) {
-                    if (!raw[j].isReported) continue
-                    if (raw[j].isWet) {
-                        faultIndices.add(i)
-                        faultIndices.add(j)
-                    }
-                }
-            }
-        }
-
-        return raw.mapIndexed { idx, ch ->
-            ch.copy(isFault = idx in faultIndices)
-        }
-    }
-
-    fun hasImpossibleWiringFault(useFiveProbes: Boolean): Boolean {
-        return orderedChannels(useFiveProbes).any { it.isFault }
-    }
-
-    fun conflictingSummary(useFiveProbes: Boolean): String {
-        val channels = orderedChannels(useFiveProbes)
-        val dryLower = channels.filter { it.isFault && !it.isWet }.joinToString(", ") { "${it.id} (${it.label}) DRY" }
-        val wetUpper = channels.filter { it.isFault && it.isWet }.joinToString(", ") { "${it.id} (${it.label}) WET" }
-        return if (dryLower.isNotEmpty() && wetUpper.isNotEmpty()) {
-            "$dryLower below $wetUpper"
-        } else {
-            "Upper probe wet while lower probe dry"
-        }
-    }
-
-    fun derivedLevelPercent(useFiveProbes: Boolean): Int {
-        return when {
-            p4 -> 100
-            p3 -> 75
-            p2 -> 40
-            p1 -> 20
-            useFiveProbes && p0 == true -> 10
-            else -> 0
-        }
-    }
-
-    companion object {
-        fun steppedLevels(useFiveProbes: Boolean): List<Int> {
-            return if (useFiveProbes) listOf(0, 10, 20, 40, 75, 100) else listOf(0, 20, 40, 75, 100)
-        }
-
-        fun forLevel(levelPercent: Int, useFiveProbes: Boolean): ProbeStates {
-            return ProbeStates(
-                p0 = if (useFiveProbes) levelPercent >= 10 else null,
-                p1 = levelPercent >= 20,
-                p2 = levelPercent >= 40,
-                p3 = levelPercent >= 75,
-                p4 = levelPercent >= 100
-            )
-        }
-    }
-}
-
-/**
- * Mutually exclusive ESP32 hardware LED mirror state.
- * Strict priority: Red (Fault/Critical Low) > Green (Full) > Blue (Nominal).
- */
-@Immutable
-data class LedStatus(
-    val green: Boolean = false,
-    val blue: Boolean = false,
-    val red: Boolean = false
+data class VirtualLedStatus(
+    val linkActive: Boolean = false,
+    val isLocalLan: Boolean = false,
+    val activeFill: Boolean = false,
+    val faultActive: Boolean = false
 )
 
 @Immutable
 data class TelemetryData(
-    val levelPercent: Int = 0,
-    val probes: ProbeStates = ProbeStates(),
-    val flowLPM: Float = 0f,
-    val totalLiters: Float = 0f,
-    val pulses: Int = 0,
-    val fsmState: FsmState = FsmState.STATE_BOOT,
-    val inValve: Boolean = false,
-    val outValve: Boolean = false,
-    val pump: Boolean = false,
-    val alarm: Boolean = false,
-    // Strictly firmware-reported probe fault flag; always evaluate dynamic effective fault via hasEffectiveProbeFault()
-    val probeFault: Boolean = false,
-    val dryRunFault: Boolean = false,
-    val fullStabilitySec: Int = 0,
-    val dryRunSec: Int = 0,
-    val oledLines: List<String> = listOf("AQUAINTEL v13.0", "AWAITING ESP32..."),
-    val timestamp: Long = 0L,
-    val bootSessionId: String = "",
-    val deviceIp: String = "",
-    val heartbeatSeq: Long = 0L,
-    val uptimeMs: Long = 0L
+    val levelPercent: Float = 0f,
+    val smoothedLevelPercent: Float = 0f,
+    val distanceCm: Float = 0f,
+    val waterDepthCm: Float = 0f,
+    val volumeLiters: Float = 0f,
+    val flowRateLpm: Float = 0f,
+    val sessionLiters: Float = 0f,
+    val dailyTotalLiters: Float = 0f,
+    val mode: SystemMode = SystemMode.AUTO,
+    val fsmState: FsmState = FsmState.IDLE,
+    val relays: RelayStates = RelayStates(),
+    val faults: FaultStatus = FaultStatus(),
+    val system: SystemTelemetry = SystemTelemetry(),
+    val dryRunElapsedSec: Int = 0
 ) {
-    fun hasEffectiveProbeFault(useFiveProbes: Boolean): Boolean {
-        return probeFault || probes.hasImpossibleWiringFault(useFiveProbes)
+    val isManualMode: Boolean
+        get() = mode == SystemMode.MANUAL
+
+    val isSafeLock: Boolean
+        get() = mode == SystemMode.SAFE_LOCK
+
+    fun effectiveFault(calibration: TankCalibration): FaultStatus {
+        if (faults.active && faults.code != FaultCode.NONE) return faults
+        if (fsmState == FsmState.FAULT) {
+            return FaultStatus(
+                active = true,
+                code = if (faults.code != FaultCode.NONE) faults.code else FaultCode.DRY_RUN_FAULT,
+                message = faults.displayMessage().ifBlank { "Controller fault active" }
+            )
+        }
+        if (system.timestamp > 0L && distanceCm <= 0f) {
+            return FaultStatus(
+                active = true,
+                code = FaultCode.ULTRASONIC_TIMEOUT,
+                message = FaultCode.ULTRASONIC_TIMEOUT.defaultMessage
+            )
+        }
+        if (distanceCm > 0f && distanceCm < calibration.blindSpotCm) {
+            return FaultStatus(
+                active = true,
+                code = FaultCode.ULTRASONIC_BLIND_SPOT,
+                message = "Water ${"%.1f".format(distanceCm)} cm from AJ-SR04T probe (< ${calibration.blindSpotCm.toInt()} cm blind zone)."
+            )
+        }
+        if (levelPercent >= 98f && relays.pump) {
+            return FaultStatus(
+                active = true,
+                code = FaultCode.OVERFLOW_RISK,
+                message = FaultCode.OVERFLOW_RISK.defaultMessage
+            )
+        }
+        return FaultStatus(active = false, code = FaultCode.NONE, message = "")
     }
 
-    val hasEffectiveDryRunFault: Boolean
-        get() = dryRunFault || fsmState == FsmState.STATE_DRY_RUN_FAULT
-
-    val isManualOverrideConfirmed: Boolean
-        get() = fsmState == FsmState.STATE_MANUAL_OVERRIDE
-
-    fun ledStatus(useFiveProbes: Boolean): LedStatus {
-        val red = hasEffectiveDryRunFault ||
-            hasEffectiveProbeFault(useFiveProbes) ||
-            fsmState == FsmState.STATE_CRITICAL_LOW ||
-            levelPercent < 20
-        val green = !red && (fsmState == FsmState.STATE_FULL || levelPercent >= 100)
-        val blue = !red && !green && fsmState != FsmState.STATE_BOOT
-        return LedStatus(green = green, blue = blue, red = red)
+    fun virtualLeds(
+        isOffline: Boolean,
+        activeLink: ActiveLinkSource,
+        calibration: TankCalibration
+    ): VirtualLedStatus {
+        val fault = effectiveFault(calibration)
+        return VirtualLedStatus(
+            linkActive = !isOffline && activeLink != ActiveLinkSource.OFFLINE,
+            isLocalLan = activeLink == ActiveLinkSource.LOCAL_LAN,
+            activeFill = !isOffline && (fsmState == FsmState.FILLING || relays.pump),
+            faultActive = isOffline || fault.active
+        )
     }
 }
 
-/**
- * Pure, deterministic SCADA safety interlocks & state transitions shared by ViewModel and JUnit tests.
- */
 sealed class CommandGuardResult {
     data object Allowed : CommandGuardResult()
     data class Blocked(
@@ -287,38 +362,67 @@ sealed class CommandGuardResult {
 
 object ScadaSafetyEngine {
 
-    fun validateCommand(
-        command: String,
+    const val DRY_RUN_FLOW_THRESHOLD_LPM = 0.2f
+    const val DRY_RUN_TRIP_SECONDS = 5
+    const val OVERFLOW_PUMP_BLOCK_PCT = 98f
+
+    fun validateRelayToggle(
+        channel: RelayChannel,
+        desiredOn: Boolean,
         telemetry: TelemetryData,
+        calibration: TankCalibration,
         isOffline: Boolean
     ): CommandGuardResult {
         if (isOffline) {
             return CommandGuardResult.Blocked(
-                toastMessage = "ESP32 OFFLINE — Edge Safety Active. Remote commands disabled."
+                toastMessage = "Hardware Offline — controls locked until live heartbeat resumes."
             )
         }
 
-        if (ScadaCommand.isManualOnly(command) && !telemetry.isManualOverrideConfirmed) {
+        val activeFault = telemetry.effectiveFault(calibration)
+        if (telemetry.mode == SystemMode.SAFE_LOCK) {
             return CommandGuardResult.Blocked(
-                toastMessage = "Manual controls locked — switch to OVERRIDE ON first."
+                toastMessage = "Safe Lock active — tap Reset Fault to clear lockout first."
             )
         }
 
-        // Bidirectional Dead-Head Pump Guard #1: block PUMP ON when IN_VALVE is closed
-        if (command == ScadaCommand.PUMP_ON && !telemetry.inValve) {
+        if (telemetry.mode != SystemMode.MANUAL) {
             return CommandGuardResult.Blocked(
-                toastMessage = "Dead-Head Guard: Open IN VALVE before starting PUMP.",
-                logMessage = "BLOCKED [PUMP ON]: IN_VALVE is closed (Dead-Head Guard)",
-                logType = "WARNING"
+                toastMessage = "Switch to MANUAL to override relays."
             )
         }
 
-        // Bidirectional Dead-Head Pump Guard #2: block IN CLOSE when PUMP is running
-        if (command == ScadaCommand.IN_CLOSE && telemetry.pump) {
+        if (channel == RelayChannel.PUMP && desiredOn) {
+            if (activeFault.active && activeFault.code == FaultCode.DRY_RUN_FAULT) {
+                return CommandGuardResult.Blocked(
+                    toastMessage = "DRY_RUN_FAULT locked — tap Reset Fault before restarting Pump.",
+                    logMessage = "BLOCKED [PUMP ON]: DRY_RUN_FAULT lockout active"
+                )
+            }
+            if (activeFault.active && (activeFault.code == FaultCode.ULTRASONIC_BLIND_SPOT || activeFault.code == FaultCode.OVERFLOW_RISK)) {
+                return CommandGuardResult.Blocked(
+                    toastMessage = "Overflow/Blind-Spot Guard: Pump start blocked.",
+                    logMessage = "BLOCKED [PUMP ON]: ${activeFault.code.wireName}"
+                )
+            }
+            if (telemetry.levelPercent >= OVERFLOW_PUMP_BLOCK_PCT) {
+                return CommandGuardResult.Blocked(
+                    toastMessage = "Overflow Guard: Tank is >= 98% full — Pump ON blocked.",
+                    logMessage = "BLOCKED [PUMP ON]: level ${"%.1f".format(telemetry.levelPercent)}% >= 98%"
+                )
+            }
+            if (!telemetry.relays.inValve) {
+                return CommandGuardResult.Blocked(
+                    toastMessage = "Dead-Head Guard: Open Inlet Valve (IN1) before turning Pump ON.",
+                    logMessage = "BLOCKED [PUMP ON]: Inlet Valve (GPIO 26) is closed"
+                )
+            }
+        }
+
+        if (channel == RelayChannel.IN_VALVE && !desiredOn && telemetry.relays.pump) {
             return CommandGuardResult.Blocked(
-                toastMessage = "Dead-Head Guard: Stop PUMP before closing IN VALVE.",
-                logMessage = "BLOCKED [IN CLOSE]: PUMP is running (Dead-Head Guard)",
-                logType = "WARNING"
+                toastMessage = "Dead-Head Guard: Stop Pump (IN3) before closing Inlet Valve.",
+                logMessage = "BLOCKED [IN1 CLOSE]: 12V Pump (GPIO 4) is still running"
             )
         }
 
@@ -326,151 +430,63 @@ object ScadaSafetyEngine {
     }
 
     /**
-     * Emergency STOP ALL MUST latch into STATE_MANUAL_OVERRIDE so Core 1 never auto-restarts pumping.
+     * Exponential Moving Average (EMA) filter to eliminate minor ultrasonic water-ripple UI jitter
+     * while immediately snapping on initial packet or large real jumps (> 12%).
      */
-    fun applyEmergencyStopAll(current: TelemetryData, nowMs: Long): TelemetryData {
-        return current.copy(
-            fsmState = FsmState.STATE_MANUAL_OVERRIDE,
-            inValve = false,
-            outValve = false,
-            pump = false,
-            alarm = false,
-            flowLPM = 0f,
-            fullStabilitySec = 0,
-            dryRunSec = 0,
-            oledLines = listOf("EMERGENCY STOP ALL", "LATCHED MANUAL OFF"),
-            timestamp = nowMs
-        )
+    fun smoothLevelEma(previous: Float, incoming: Float, hasPrevious: Boolean, alpha: Float = 0.35f): Float {
+        val clamped = incoming.coerceIn(0f, 100f)
+        if (!hasPrevious || abs(clamped - previous) > 12f) return clamped
+        return (previous + alpha * (clamped - previous)).coerceIn(0f, 100f)
     }
 
     /**
-     * Evaluates automatic Core 1 FSM state from BC547 probes with strict safety locks:
-     * 1. Dry-run fault locks all actuators OFF + alarm ON.
-     * 2. Probe wiring fault forces all actuators OFF + alarm ON and refuses to start pumping.
+     * Tracks YF-S201 dry-run duration: if Pump (IN3) is ON and flowRateLpm < 0.2 L/min for > 5 seconds,
+     * returns tripped = true.
      */
-    fun evaluateAutoFsm(base: TelemetryData, useFiveProbes: Boolean, nowMs: Long): TelemetryData {
-        if (base.hasEffectiveDryRunFault) {
-            return base.copy(
-                fsmState = FsmState.STATE_DRY_RUN_FAULT,
-                inValve = false,
-                pump = false,
-                outValve = false,
-                flowLPM = 0f,
-                alarm = true,
-                oledLines = listOf("DRY-RUN FAULT >60s", "FLOW:0.0L/m RESET!"),
-                timestamp = nowMs
-            )
+    fun evaluateDryRun(
+        pumpOn: Boolean,
+        flowRateLpm: Float,
+        previousElapsedSec: Int,
+        deltaSec: Int = 1
+    ): Pair<Int, Boolean> {
+        if (!pumpOn || flowRateLpm >= DRY_RUN_FLOW_THRESHOLD_LPM) {
+            return 0 to false
         }
-
-        if (base.hasEffectiveProbeFault(useFiveProbes)) {
-            return base.copy(
-                fsmState = FsmState.STATE_IDLE,
-                inValve = false,
-                pump = false,
-                outValve = false,
-                flowLPM = 0f,
-                alarm = true,
-                fullStabilitySec = 0,
-                oledLines = listOf("PROBE WIRING FAULT", "ALL ACTUATORS LOCKED"),
-                timestamp = nowMs
-            )
-        }
-
-        val level = base.levelPercent
-        return when {
-            level < 20 -> base.copy(
-                fsmState = FsmState.STATE_CRITICAL_LOW,
-                inValve = true,
-                pump = true,
-                outValve = false,
-                alarm = true,
-                flowLPM = 4.2f,
-                fullStabilitySec = 0,
-                oledLines = listOf("CRIT LOW: $level% ALM", "OUT:LOCKED CLOSED"),
-                timestamp = nowMs
-            )
-
-            level <= 40 -> base.copy(
-                fsmState = FsmState.STATE_FILLING,
-                inValve = true,
-                pump = true,
-                outValve = true,
-                alarm = false,
-                flowLPM = 4.6f,
-                fullStabilitySec = 0,
-                oledLines = formatOledLines(FsmState.STATE_FILLING, level, 4.6f, true, true, true),
-                timestamp = nowMs
-            )
-
-            level >= 100 -> base.copy(
-                fsmState = FsmState.STATE_FULL,
-                inValve = false,
-                pump = false,
-                outValve = true,
-                alarm = false,
-                flowLPM = 0f,
-                fullStabilitySec = 3,
-                oledLines = formatOledLines(FsmState.STATE_FULL, 100, 0f, false, false, true),
-                timestamp = nowMs
-            )
-
-            else -> base.copy(
-                fsmState = FsmState.STATE_IDLE,
-                inValve = false,
-                pump = false,
-                outValve = true,
-                alarm = false,
-                flowLPM = 0f,
-                fullStabilitySec = 0,
-                oledLines = formatOledLines(FsmState.STATE_IDLE, level, 0f, false, false, true),
-                timestamp = nowMs
-            )
-        }
+        val nextSec = (previousElapsedSec + deltaSec).coerceAtLeast(0)
+        return nextSec to (nextSec > DRY_RUN_TRIP_SECONDS)
     }
 
-    fun isCommandReconciled(
-        pendingCommand: String,
-        data: TelemetryData,
-        useFiveProbes: Boolean
+    /**
+     * Hardware-ACK confirmation check: returns true only when live ESP32 telemetry reflects
+     * the requested emergency stop, fault reset, mode switch, or relay target.
+     */
+    fun isCommandConfirmed(
+        pendingKey: PendingControlKey,
+        payload: ScadaCommandPayload,
+        incoming: TelemetryData
     ): Boolean {
-        return when (pendingCommand) {
-            ScadaCommand.AUTO -> data.fsmState != FsmState.STATE_MANUAL_OVERRIDE
-            ScadaCommand.OVERRIDE_ON -> data.fsmState == FsmState.STATE_MANUAL_OVERRIDE
-            ScadaCommand.STOP_ALL -> data.fsmState == FsmState.STATE_MANUAL_OVERRIDE &&
-                !data.pump && !data.inValve && !data.outValve && !data.alarm
-            ScadaCommand.RESET -> !data.hasEffectiveDryRunFault &&
-                !data.hasEffectiveProbeFault(useFiveProbes) && !data.alarm
-            ScadaCommand.IN_OPEN -> data.inValve
-            ScadaCommand.IN_CLOSE -> !data.inValve
-            ScadaCommand.OUT_OPEN -> data.outValve
-            ScadaCommand.OUT_CLOSE -> !data.outValve
-            ScadaCommand.PUMP_ON -> data.pump
-            ScadaCommand.PUMP_OFF -> !data.pump
-            ScadaCommand.ALARM_ON -> data.alarm
-            ScadaCommand.ALARM_OFF -> !data.alarm
-            else -> false
+        return when (pendingKey) {
+            PendingControlKey.EMERGENCY_STOP ->
+                !incoming.relays.inValve && !incoming.relays.outValve &&
+                    !incoming.relays.pump && !incoming.relays.aux
+            PendingControlKey.RESET_FAULT ->
+                !incoming.faults.active && incoming.faults.code == FaultCode.NONE &&
+                    incoming.fsmState != FsmState.FAULT
+            PendingControlKey.MODE_AUTO -> incoming.mode == SystemMode.AUTO
+            PendingControlKey.MODE_MANUAL -> incoming.mode == SystemMode.MANUAL
+            PendingControlKey.IN_VALVE -> incoming.relays.inValve == payload.relays.inValve
+            PendingControlKey.OUT_VALVE -> incoming.relays.outValve == payload.relays.outValve
+            PendingControlKey.PUMP -> incoming.relays.pump == payload.relays.pump
+            PendingControlKey.AUX -> incoming.relays.aux == payload.relays.aux
+            PendingControlKey.CALIBRATION -> true
         }
-    }
-
-    fun formatOledLines(
-        fsm: FsmState,
-        levelPct: Int,
-        flowLpm: Float,
-        inValve: Boolean,
-        pump: Boolean,
-        outValve: Boolean
-    ): List<String> {
-        val line1 = "${fsm.shortLabel}: $levelPct% ${"%.1f".format(flowLpm)}L/m"
-        val line2 = "IN:${if (inValve) "ON" else "OFF"} PMP:${if (pump) "ON" else "OFF"} OUT:${if (outValve) "ON" else "OFF"}"
-        return listOf(line1, line2)
     }
 
     /**
      * Cache-safe Cloud Firestore Watchdog filter:
-     * - Cached snapshots (isFromCache == true) MUST NEVER reset the Offline Watchdog or clear offline state.
-     * - Server-confirmed snapshots advance the watchdog when it is the first server telemetry in this session,
-     *   when heartbeatSeq strictly increments, when bootSessionId changes (ESP32 reboot), or when live payload
-     *   fields genuinely changed.
+     * - Cached snapshots (isFromCache == true) NEVER reset the Offline Watchdog.
+     * - Server snapshots advance the watchdog when first received, when uptimeSec/timestamp advances,
+     *   or when live ultrasonic/relay/fault values change.
      */
     fun shouldAcceptCloudTelemetryForWatchdog(
         isFromCache: Boolean,
@@ -479,49 +495,24 @@ object ScadaSafetyEngine {
     ): Boolean {
         if (isFromCache) return false
         if (previousServerTelemetry == null) return true
-        if (incoming.heartbeatSeq > previousServerTelemetry.heartbeatSeq) return true
-        if (incoming.bootSessionId.isNotEmpty() && incoming.bootSessionId != previousServerTelemetry.bootSessionId) {
-            return true
-        }
+        if (incoming.system.uptimeSec != previousServerTelemetry.system.uptimeSec) return true
+        if (incoming.system.timestamp > previousServerTelemetry.system.timestamp) return true
         return incoming.levelPercent != previousServerTelemetry.levelPercent ||
-            incoming.probes != previousServerTelemetry.probes ||
-            incoming.flowLPM != previousServerTelemetry.flowLPM ||
-            incoming.totalLiters != previousServerTelemetry.totalLiters ||
-            incoming.pulses != previousServerTelemetry.pulses ||
+            incoming.distanceCm != previousServerTelemetry.distanceCm ||
+            incoming.flowRateLpm != previousServerTelemetry.flowRateLpm ||
+            incoming.sessionLiters != previousServerTelemetry.sessionLiters ||
+            incoming.dailyTotalLiters != previousServerTelemetry.dailyTotalLiters ||
+            incoming.mode != previousServerTelemetry.mode ||
             incoming.fsmState != previousServerTelemetry.fsmState ||
-            incoming.inValve != previousServerTelemetry.inValve ||
-            incoming.outValve != previousServerTelemetry.outValve ||
-            incoming.pump != previousServerTelemetry.pump ||
-            incoming.alarm != previousServerTelemetry.alarm ||
-            incoming.probeFault != previousServerTelemetry.probeFault ||
-            incoming.dryRunFault != previousServerTelemetry.dryRunFault ||
-            incoming.fullStabilitySec != previousServerTelemetry.fullStabilitySec ||
-            incoming.dryRunSec != previousServerTelemetry.dryRunSec ||
-            incoming.oledLines != previousServerTelemetry.oledLines ||
-            incoming.deviceIp != previousServerTelemetry.deviceIp
-    }
-
-    /**
-     * Validates incoming command ACKs against the currently pending command requestId so stale
-     * or mismatched Firestore/WebSocket ACKs never prematurely unlock buttons or show wrong toasts.
-     */
-    fun shouldProcessCommandAck(
-        pendingRequestId: String?,
-        pendingCommand: String?,
-        ackRequestId: String,
-        ackCommand: String
-    ): Boolean {
-        if (pendingCommand.isNullOrBlank()) return false
-        if (pendingRequestId != null && ackRequestId.isNotEmpty()) {
-            return ackRequestId == pendingRequestId
-        }
-        return ackCommand.equals(pendingCommand, ignoreCase = true)
+            incoming.relays != previousServerTelemetry.relays ||
+            incoming.faults != previousServerTelemetry.faults ||
+            incoming.system.rssiDbm != previousServerTelemetry.system.rssiDbm
     }
 }
 
 @Immutable
 data class WatchdogState(
-    val isOffline: Boolean = false,
+    val isOffline: Boolean = true,
     val staleSeconds: Long = 0L,
     val lastSeenElapsedMs: Long = 0L,
     val simulatedOffline: Boolean = false
@@ -530,50 +521,40 @@ data class WatchdogState(
 @Immutable
 data class SystemMetrics(
     val latencyMs: Long = 0L,
-    val serverUptime: String = "--",
-    val connectedClients: Int = 0,
-    val uptimeMs: Long = 0L
+    val activeLink: ActiveLinkSource = ActiveLinkSource.OFFLINE,
+    val failoverActive: Boolean = false
 )
 
-enum class QaScenario(val label: String, val subtitle: String) {
-    NORMAL_FILL(
-        "Normal Auto-Fill (40% -> 75%)",
-        "Starts STATE_FILLING with IN+PUMP open at 4.6 L/m"
+enum class BenchScenario(
+    val title: String,
+    val subtitle: String
+) {
+    LIVE_FILLING(
+        "Live Auto-Fill (42% → 95%)",
+        "Continuous ultrasonic fill @ 4.8 L/min with Inlet + Pump active"
     ),
-    THROTTLING_APPROACH(
-        "Throttling Approach (75% -> 100%)",
-        "Enters STATE_THROTTLING @ 75% (2.2 L/m) into 100% 3s check"
-    ),
-    FULL_STABILITY(
-        "3s Full Stability Cutoff",
-        "Sets 100% probes & runs 3s stability countdown into STATE_FULL"
-    ),
-    CRITICAL_LOW(
-        "Critical Low & OUT Lock",
-        "Drops probes dry (<20%), locks OUT closed, pumps @ 4.2 L/m"
-    ),
-    DRY_RUN_COUNTDOWN(
-        "Dry-Run Countdown (55s -> 60s)",
-        "Runs pump at 0.0 L/m from 55s to watch 60s auto-trip live"
+    LIVE_DRAINING(
+        "Live Draining Cycle",
+        "Outlet valve open @ 3.4 L/min drawing down tank smoothly"
     ),
     DRY_RUN_FAULT(
-        "60s Dry-Run Fault (Instant)",
-        "Locks out pump after 60s at 0.0 L/m; test RESET recovery"
+        "Dry-Run Fault (>5s @ <0.2 L/m)",
+        "Trips DRY_RUN_FAULT lockout, triggers mobile audio/haptic alarm"
     ),
-    PROBE_WIRING_FAULT(
-        "Impossible Probe Fault (Two-Step Reset)",
-        "Sets P2 DRY below P3 WET; RESET rejects until probes are fixed"
+    ULTRASONIC_BLIND_SPOT(
+        "Ultrasonic Blind-Spot (<22 cm)",
+        "Water enters AJ-SR04T <22 cm blind zone — overflow danger alarm"
     ),
-    MANUAL_DEAD_HEAD_TEST(
-        "Manual Dead-Head Lock Check",
-        "Enters MANUAL OVERRIDE with IN+PUMP closed to test both guards"
+    ULTRASONIC_TIMEOUT(
+        "Ultrasonic Echo Timeout (0 cm)",
+        "Simulates disconnected probe / 0 cm echo timeout fault"
     ),
-    BOOT_INIT(
-        "ESP32 Boot & Session Reboot (2s)",
-        "Holds STATE_BOOT for 2s with new bootSessionId -> STATE_IDLE"
+    OVERFLOW_RISK(
+        "98% Overflow Guard Lock",
+        "Raises level to 98.5% to verify Pump ON hardware safety block"
     ),
-    WIFI_DROP(
-        "Simulate Wi-Fi Drop (>6s)",
-        "Triggers ESP32 OFFLINE Watchdog & locks all remote controls"
+    ESP32_OFFLINE(
+        "ESP32 Heartbeat Loss (>10s)",
+        "Triggers Offline Safe State banner, dims readings & locks relays"
     )
 }

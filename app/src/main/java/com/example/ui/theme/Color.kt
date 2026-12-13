@@ -2,31 +2,34 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// --- 3.0 Pure-Black Borderless OLED Surface Hierarchy ---
-val OledCanvas = Color(0xFF000000)         // True 3.0 pitch-black OLED canvas
-val OledSurfaceL1 = Color(0xFF000000)      // Seamless borderless canvas (zero box contrast)
-val OledPillFill = Color(0x12FFFFFF)       // Soft borderless pill/button fill (#FFFFFF @ 7%)
-val OledSoftFill = Color(0x0DFFFFFF)       // Whisper-light input & chip fill (#FFFFFF @ 5%)
-val OledTileActive = Color(0x16FFFFFF)     // Borderless active interactive fill (#FFFFFF @ 9%)
-val OledTileLocked = Color(0x08FFFFFF)     // Subtle dimmed inactive/locked fill (#FFFFFF @ 3%)
-val OledBezel = Color(0xFF000000)          // Frameless OLED HUD directly on #000000
-val OledHairline = Color.Transparent       // Zero borders in 3.0 borderless system
-val OledHairlineStrong = Color.Transparent // Zero dividers in 3.0 borderless system
+// --- Pure Deep Black Canvas & Obsidian Glassmorphism Hierarchy ---
+val OledCanvas = Color(0xFF000000)           // Pure #000000 deep black background
+val ObsidianGlass = Color(0xB8101622)        // rgba(16, 22, 34, 0.72) primary glass card
+val ObsidianGlassStrong = Color(0xD9101622)  // rgba(16, 22, 34, 0.85) elevated controls/nav
+val ObsidianGlassSubtle = Color(0x80101622)  // rgba(16, 22, 34, 0.50) nested metric chips
+val GlassBorder = Color(0x14FFFFFF)          // rgba(255, 255, 255, 0.08) 1px subtle border
+val GlassBorderActive = Color(0x3300D4FF)    // Luminous cyan active focus ring
 
-// --- Vivid Industrial Semantic Accents (WCAG AAA on #000000) ---
-val SuccessGreen = Color(0xFF30D158)       // Safe / Full / Green LED
-val NeonGreen = Color(0xFF30D158)          // Alias aligned to OLED Precision Green
-val AccentBlue = Color(0xFF0A84FF)         // Active Flow / Filling / Blue LED
-val ElectricCyan = Color(0xFF32ADE6)       // Telemetry Cyan / Probe Wet
-val WarningAmber = Color(0xFFFFD60A)       // Caution / Throttling / Override / Dead-Head
-val ErrorRed = Color(0xFFFF453A)           // Critical / Dry-Run / Probe Fault / STOP ALL / Red LED
+// --- Primary Water & Cloud Sync Accents (Deep Sea Blue -> Luminous Aqua/Cyan) ---
+val DeepSeaBlue = Color(0xFF0A2E52)          // Deep oceanic base gradient
+val LuminousCyan = Color(0xFF00D4FF)         // Primary water, active fill & Cloud Sync accent
+val ElectricCyan = LuminousCyan              // Alias
+val AccentBlue = Color(0xFF0EA5E9)           // Secondary aquatic highlight
 
-// --- High-Contrast Typography Tokens (WCAG AAA on #000000) ---
-val TextPrimary = Color(0xFFF7F9FC)        // Crisp white display & telemetry text (>19:1)
-val TextSecondary = Color(0xFFA2AEBE)      // Secondary captions & labels (>8.5:1)
-val TextMuted = Color(0xFF7B889A)          // Metadata & GPIO annotations (>5.3:1)
+// --- Pro Mode, Analytics & Local LAN Accents (Deep Dark Purple) ---
+val ProPurpleDark = Color(0xFF6D28D9)        // Deep purple surface accent
+val ProPurple = Color(0xFF8B5CF6)            // Luminous purple LAN / Pro / Analytics accent
 
-// --- Semantic Aliases Preserved for Compatibility ---
-val CyberDarkBg = OledCanvas
-val CyberCardBg = OledCanvas
-val CyberBorder = Color.Transparent
+// --- Critical Faults & Emergency Stop ONLY (Blood Dark Red) ---
+val BloodRedDark = Color(0xFF991B1B)         // Deep blood red danger fill
+val BloodRed = Color(0xFFEF4444)             // Critical alert / Emergency stop accent
+val ErrorRed = BloodRed                      // Alias
+
+// --- Supporting Status Accents ---
+val SuccessGreen = Color(0xFF22C55E)         // Healthy / Link OK / Full
+val WarningAmber = Color(0xFFF59E0B)         // Syncing / Manual Override / Caution
+
+// --- High-Contrast Typography Tokens ---
+val TextPrimary = Color(0xFFF8FAFC)          // Crisp white primary telemetry text
+val TextSecondary = Color(0xFF94A3B8)        // Secondary labels & descriptions
+val TextMuted = Color(0xFF64748B)            // GPIO pins & technical metadata
