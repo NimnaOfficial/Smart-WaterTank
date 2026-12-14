@@ -12,11 +12,13 @@ import com.example.data.models.TransportMode
 import com.example.data.preferences.AppPreferencesRepository
 import com.example.network.AquaFirebaseClient
 import com.example.network.AquaWebSocketClient
+import com.example.network.ConnectionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -96,11 +98,20 @@ class AquaNotificationActionReceiver : BroadcastReceiver() {
 
         if (!cloudSent && cfg.serverIp.isNotBlank() && cfg.transportMode != TransportMode.SIMULATOR) {
             val ws = AquaWebSocketClient()
-            ws.connect(cfg.serverIp, cfg.serverPort)
-            delay(1_200L)
-            ws.sendCommandPayload(payload)
-            delay(400L)
-            ws.destroy()
+            try {
+                ws.connect(cfg.serverIp, cfg.serverPort)
+                val connected = withTimeoutOrNull(2_500L) {
+                    ws.connectionState.first { it == ConnectionState.CONNECTED }
+                } != null
+                if (connected) {
+                    ws.sendCommandPayload(payload)
+                    delay(350L)
+                } else {
+                    Log.w(TAG, "LAN WebSocket fallback timed out connecting to ${cfg.serverIp}:${cfg.serverPort}")
+                }
+            } finally {
+                ws.destroy()
+            }
         }
     }
 

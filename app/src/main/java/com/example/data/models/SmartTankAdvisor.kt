@@ -17,7 +17,7 @@ enum class SmartQuickAction(val label: String) {
     RESUME_AUTO("Resume Auto"),
     RESET_FAULT("Reset Fault"),
     RECONNECT("Reconnect Now"),
-    GOOGLE_SIGN_IN("Sign in with Google"),
+    GOOGLE_SIGN_IN("Sign In to Cloud"),
     START_BENCH_SIM("Try Bench Simulator")
 }
 
@@ -83,7 +83,7 @@ object SmartTankAdvisor {
                 tone = SmartAdvisorTone.ATTENTION,
                 statusPill = "SIGN-IN REQUIRED",
                 headline = "Connect Cloud SCADA",
-                explanation = "Sign in with Google to sync your ESP32 over Firebase Cloud, or launch Bench Simulator offline.",
+                explanation = "Sign in with Email & Password or Google to sync your ESP32 over Firebase Cloud, or launch Bench Simulator offline.",
                 primaryAction = SmartQuickAction.GOOGLE_SIGN_IN,
                 secondaryAction = SmartQuickAction.START_BENCH_SIM
             )

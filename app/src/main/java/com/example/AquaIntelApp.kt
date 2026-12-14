@@ -5,19 +5,27 @@ import android.util.Log
 import com.example.notifications.AquaNotificationChannels
 import com.google.firebase.FirebaseApp
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
 /**
- * Custom Application class initializing Firebase safely, registering notification channels,
- * and installing a global crash logger.
+ * Custom Application class initializing Firebase safely, registering notification channels
+ * off the main thread, and installing a global crash logger.
  */
 class AquaIntelApp : Application() {
 
     private val TAG = "AquaIntelApp"
+    private val appScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     override fun onCreate() {
         super.onCreate()
         installGlobalCrashHandler()
         initializeFirebaseSafely()
-        AquaNotificationChannels.registerAll(this)
+        appScope.launch {
+            AquaNotificationChannels.registerAll(this@AquaIntelApp)
+        }
     }
 
     private fun initializeFirebaseSafely() {

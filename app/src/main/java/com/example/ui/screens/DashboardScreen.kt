@@ -56,6 +56,7 @@ import com.example.data.models.PendingControlKey
 import com.example.data.models.SmartAdvisorTone
 import com.example.data.models.SmartQuickAction
 import com.example.data.models.SystemMode
+import com.example.ui.components.Esp32PairingHealthCard
 import com.example.ui.components.GlassmorphicCard
 import com.example.ui.components.HydraulicFlowDiagram
 import com.example.ui.components.WaterTankVisualizer
@@ -86,7 +87,8 @@ fun DashboardScreen(
     onEmergencyStop: () -> Unit,
     onSmartAction: (SmartQuickAction) -> Unit,
     onOpenControls: () -> Unit,
-    onOpenCalibration: () -> Unit
+    onOpenCalibration: () -> Unit,
+    onSwitchToLan: (String) -> Unit
 ) {
     val telemetry = uiState.telemetry
     val isFilling = telemetry.fsmState == FsmState.FILLING || telemetry.relays.pump
@@ -132,6 +134,7 @@ fun DashboardScreen(
                         currentMode = telemetry.mode,
                         pendingControl = uiState.pendingControl,
                         isOffline = uiState.watchdog.isOffline,
+                        isFaultLocked = telemetry.isSafeLock || uiState.activeFault.active,
                         onSetMode = onSetMode
                     )
                 }
@@ -202,6 +205,13 @@ fun DashboardScreen(
 
                 item(key = "pro_flow_dryrun_card") {
                     FlowAndDryRunCard(uiState = uiState)
+                }
+
+                item(key = "pro_pairing_health_card") {
+                    Esp32PairingHealthCard(
+                        uiState = uiState,
+                        onSwitchToLan = onSwitchToLan
+                    )
                 }
 
                 item(key = "pro_esp32_system_card") {
@@ -338,11 +348,12 @@ private fun AutoManualToggleCard(
     currentMode: SystemMode,
     pendingControl: PendingControlKey?,
     isOffline: Boolean,
+    isFaultLocked: Boolean,
     onSetMode: (SystemMode) -> Unit
 ) {
     val isSyncingAuto = pendingControl == PendingControlKey.MODE_AUTO
     val isSyncingManual = pendingControl == PendingControlKey.MODE_MANUAL
-    val enabled = !isOffline && pendingControl == null
+    val enabled = !isOffline && !isFaultLocked && pendingControl == null
 
     val autoBg by animateColorAsState(
         targetValue = if (currentMode == SystemMode.AUTO) LuminousCyan.copy(alpha = 0.22f) else Color.Transparent,

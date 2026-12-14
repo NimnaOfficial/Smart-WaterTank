@@ -69,10 +69,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.models.BenchScenario
 import com.example.data.models.PendingControlKey
+import com.example.data.models.ScadaSafetyEngine
 import com.example.data.models.TankCalibration
 import com.example.data.models.TransportMode
 import com.example.data.preferences.NotificationPreferences
 import com.example.network.AquaWebSocketClient
+import com.example.ui.components.CloudSignInPanel
+import com.example.ui.components.Esp32PairingHealthCard
 import com.example.ui.components.GlassmorphicCard
 import com.example.ui.theme.BloodRed
 import com.example.ui.theme.GlassBorder
@@ -95,6 +98,11 @@ fun SettingsCalibrationScreen(
     onSaveDeviceId: (String) -> Unit,
     onSaveEsp32AuthUid: (String) -> Unit,
     onRunCloudLoopback: () -> Unit,
+    authError: String?,
+    authInfoMessage: String?,
+    onEmailSignIn: (String, String) -> Unit,
+    onForgotPassword: (String) -> Unit,
+    onClearAuthFeedback: () -> Unit,
     onGoogleSignIn: () -> Unit,
     onGoogleSignOut: () -> Unit,
     onSaveServerEndpoint: (String, Int) -> Unit,
@@ -107,7 +115,8 @@ fun SettingsCalibrationScreen(
     onSimLiveFillProgress: () -> Unit,
     onSimFailoverPill: () -> Unit,
     onSimSmartLeakAdvisor: () -> Unit,
-    onTriggerBenchScenario: (BenchScenario) -> Unit
+    onTriggerBenchScenario: (BenchScenario) -> Unit,
+    onSwitchToLan: (String) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -144,12 +153,12 @@ fun SettingsCalibrationScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Calibration draft fields
-    var heightDraft by remember(cal.tankHeightCm) { mutableStateOf(cal.tankHeightCm.toInt().toString()) }
-    var blindSpotDraft by remember(cal.blindSpotCm) { mutableStateOf(cal.blindSpotCm.toInt().toString()) }
-    var capacityDraft by remember(cal.tankCapacityLiters) { mutableStateOf(cal.tankCapacityLiters.toInt().toString()) }
-    var startPctDraft by remember(cal.autoFillStartPct) { mutableStateOf(cal.autoFillStartPct.toInt().toString()) }
-    var stopPctDraft by remember(cal.autoFillStopPct) { mutableStateOf(cal.autoFillStopPct.toInt().toString()) }
+    // Calibration draft fields (preserving decimals like 68.5 while stripping trailing .0)
+    var heightDraft by remember(cal.tankHeightCm) { mutableStateOf(ScadaSafetyEngine.formatCalibrationNumber(cal.tankHeightCm)) }
+    var blindSpotDraft by remember(cal.blindSpotCm) { mutableStateOf(ScadaSafetyEngine.formatCalibrationNumber(cal.blindSpotCm)) }
+    var capacityDraft by remember(cal.tankCapacityLiters) { mutableStateOf(ScadaSafetyEngine.formatCalibrationNumber(cal.tankCapacityLiters)) }
+    var startPctDraft by remember(cal.autoFillStartPct) { mutableStateOf(ScadaSafetyEngine.formatCalibrationNumber(cal.autoFillStartPct)) }
+    var stopPctDraft by remember(cal.autoFillStopPct) { mutableStateOf(ScadaSafetyEngine.formatCalibrationNumber(cal.autoFillStopPct)) }
 
     val draftCalibration = remember(heightDraft, blindSpotDraft, capacityDraft, startPctDraft, stopPctDraft) {
         TankCalibration(
@@ -182,6 +191,14 @@ fun SettingsCalibrationScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // 0. Live ESP32 Pairing & Hardware Health Diagnostics
+            item(key = "settings_pairing_health") {
+                Esp32PairingHealthCard(
+                    uiState = uiState,
+                    onSwitchToLan = onSwitchToLan
+                )
+            }
+
             // 1. Tank & AJ-SR04T Ultrasonic Calibration
             item(key = "settings_calibration") {
                 val isSyncingCal = uiState.pendingControl == PendingControlKey.CALIBRATION
@@ -252,7 +269,7 @@ fun SettingsCalibrationScreen(
                         )
                     } else {
                         Text(
-                            text = "Usable water column: ${"%.0f".format(draftCalibration.usableColumnCm)} cm · Blind zone: < ${draftCalibration.blindSpotCm.toInt()} cm",
+                            text = "Usable water column: ${ScadaSafetyEngine.formatCalibrationNumber(draftCalibration.usableColumnCm)} cm · Blind zone: < ${ScadaSafetyEngine.formatCalibrationNumber(draftCalibration.blindSpotCm)} cm",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
@@ -355,7 +372,7 @@ fun SettingsCalibrationScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Google Sign-In Status
+                    // Cloud Account Sign-In Status (Email & Password or Google)
                     if (uiState.authUser.isSignedIn) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -370,7 +387,7 @@ fun SettingsCalibrationScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = uiState.authUser.displayName.ifBlank { "Google Account Signed In" },
+                                        text = uiState.authUser.displayName.ifBlank { "Cloud Account Signed In" },
                                         color = TextPrimary,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -390,23 +407,15 @@ fun SettingsCalibrationScreen(
                             }
                         }
                     } else {
-                        Button(
-                            onClick = onGoogleSignIn,
-                            enabled = !uiState.isAuthLoading,
-                            colors = ButtonDefaults.buttonColors(containerColor = LuminousCyan, contentColor = OledCanvas),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("google_sign_in_button")
-                        ) {
-                            if (uiState.isAuthLoading) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = OledCanvas)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Signing In...", fontWeight = FontWeight.Bold)
-                            } else {
-                                Text("Sign in with Google for Cloud Sync", fontWeight = FontWeight.Bold)
-                            }
-                        }
+                        CloudSignInPanel(
+                            isLoading = uiState.isAuthLoading,
+                            authError = authError,
+                            infoMessage = authInfoMessage,
+                            onEmailSignIn = onEmailSignIn,
+                            onForgotPassword = onForgotPassword,
+                            onGoogleSignIn = onGoogleSignIn,
+                            onClearFeedback = onClearAuthFeedback
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))

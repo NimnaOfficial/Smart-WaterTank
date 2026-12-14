@@ -1,5 +1,8 @@
 package com.example
 
+import com.example.auth.mapFirebaseAuthError
+import com.example.auth.validateEmailAddress
+import com.example.auth.validateEmailPasswordSignIn
 import com.example.data.models.ActiveLinkSource
 import com.example.data.models.CommandGuardResult
 import com.example.data.models.FaultCode
@@ -61,6 +64,23 @@ class AquaIntelSafetyTest {
         // Round-trip level -> distance -> level
         val distFor65 = cal.computeDistanceForLevel(65f)
         assertEquals(65f, cal.computeLevelPercent(distFor65), 0.05f)
+    }
+
+    @Test
+    fun `default TankCalibration matches finalized 68 cm ESP32 ultrasonic tank geometry`() {
+        val defaultCal = TankCalibration()
+        assertNull(defaultCal.validate())
+        assertEquals(68f, defaultCal.tankHeightCm, 0.01f)
+        assertEquals(22f, defaultCal.blindSpotCm, 0.01f)
+        assertEquals(46f, defaultCal.usableColumnCm, 0.01f)
+        assertEquals(500f, defaultCal.tankCapacityLiters, 0.01f)
+        assertEquals(30f, defaultCal.autoFillStartPct, 0.01f)
+        assertEquals(95f, defaultCal.autoFillStopPct, 0.01f)
+
+        // At 45 cm from probe -> 23 cm depth -> exactly 50% of 46 cm usable column -> 250 L
+        assertEquals(23f, defaultCal.computeWaterDepthCm(45f), 0.01f)
+        assertEquals(50f, defaultCal.computeLevelPercent(45f), 0.01f)
+        assertEquals(250f, defaultCal.computeVolumeLiters(50f), 0.01f)
     }
 
     @Test
@@ -134,7 +154,7 @@ class AquaIntelSafetyTest {
         val cal = TankCalibration()
 
         // Locked in AUTO mode
-        val autoTel = TelemetryData(mode = SystemMode.AUTO, levelPercent = 40f, distanceCm = 70f)
+        val autoTel = TelemetryData(mode = SystemMode.AUTO, levelPercent = 40f, distanceCm = 49.6f)
         val autoBlocked = ScadaSafetyEngine.validateRelayToggle(RelayChannel.IN_VALVE, true, autoTel, cal, isOffline = false)
         assertTrue(autoBlocked is CommandGuardResult.Blocked)
         assertTrue((autoBlocked as CommandGuardResult.Blocked).toastMessage.contains("MANUAL"))
@@ -143,7 +163,7 @@ class AquaIntelSafetyTest {
         val fullTel = TelemetryData(
             mode = SystemMode.MANUAL,
             levelPercent = 98.5f,
-            distanceCm = 24f,
+            distanceCm = 22.7f,
             relays = RelayStates(inValve = true, pump = false)
         )
         val overflowBlocked = ScadaSafetyEngine.validateRelayToggle(RelayChannel.PUMP, true, fullTel, cal, isOffline = false)
@@ -154,7 +174,7 @@ class AquaIntelSafetyTest {
         val dryRunTel = TelemetryData(
             mode = SystemMode.MANUAL,
             levelPercent = 45f,
-            distanceCm = 65f,
+            distanceCm = 47.3f,
             relays = RelayStates(inValve = true, pump = false),
             faults = FaultStatus(active = true, code = FaultCode.DRY_RUN_FAULT)
         )
@@ -166,7 +186,7 @@ class AquaIntelSafetyTest {
         val closedInletTel = TelemetryData(
             mode = SystemMode.MANUAL,
             levelPercent = 45f,
-            distanceCm = 65f,
+            distanceCm = 47.3f,
             relays = RelayStates(inValve = false, pump = false)
         )
         assertTrue(
@@ -301,6 +321,28 @@ class AquaIntelSafetyTest {
         assertEquals("192.168.1.105", parsed.system.localIp)
     }
 
+    @Test
+    fun `TelemetryJsonParser parses Local LAN command_ack frames and ignores non-ack payloads`() {
+        val executedJson = """{"type":"command_ack","cmdId":"cmd-abc-123","status":"EXECUTED"}"""
+        val rejectedJson = """{"type":"command_ack","cmdId":"cmd-xyz-999","status":"REJECTED"}"""
+        val invalidStatusJson = """{"type":"command_ack","cmdId":"cmd-bad","status":"PENDING"}"""
+        val telemetryJson = """{"levelPercent":50.0,"distanceCm":45.0,"mode":"AUTO","fsmState":"IDLE"}"""
+
+        val executedAck = TelemetryJsonParser.parseCommandAck(executedJson)
+        assertNotNull(executedAck)
+        assertEquals("cmd-abc-123", executedAck!!.cmdId)
+        assertEquals("EXECUTED", executedAck.status)
+        assertNull(TelemetryJsonParser.parseJsonTelemetry(executedJson, TankCalibration()))
+
+        val rejectedAck = TelemetryJsonParser.parseCommandAck(rejectedJson)
+        assertNotNull(rejectedAck)
+        assertEquals("cmd-xyz-999", rejectedAck!!.cmdId)
+        assertEquals("REJECTED", rejectedAck.status)
+
+        assertNull(TelemetryJsonParser.parseCommandAck(invalidStatusJson))
+        assertNull(TelemetryJsonParser.parseCommandAck(telemetryJson))
+    }
+
     // --- 7. SmartTankAdvisor Guidance & ETA ---
 
     @Test
@@ -356,4 +398,91 @@ class AquaIntelSafetyTest {
         assertEquals(SmartAdvisorTone.CRITICAL, faultAdvice.tone)
         assertEquals(SmartQuickAction.RESET_FAULT, faultAdvice.primaryAction)
     }
+
+    // --- 8. ESP32 v13.0 Firmware Parity: Adaptive Timeouts, IPv4 Discovery, Decimals & AUTO Hysteresis ---
+
+    @Test
+    fun `adaptive Cloud and LAN timeouts match ESP32 HTTPS polling vs LAN WebSocket cadence`() {
+        assertEquals(
+            6_500L,
+            ScadaSafetyEngine.ackTimeoutMsFor(TransportMode.FIREBASE_CLOUD, ActiveLinkSource.CLOUD_SYNC)
+        )
+        assertEquals(
+            3_500L,
+            ScadaSafetyEngine.ackTimeoutMsFor(TransportMode.FIREBASE_CLOUD, ActiveLinkSource.LOCAL_LAN)
+        )
+        assertEquals(
+            3_500L,
+            ScadaSafetyEngine.ackTimeoutMsFor(TransportMode.LOCAL_WEBSOCKET, ActiveLinkSource.LOCAL_LAN)
+        )
+        assertEquals(
+            15_000L,
+            ScadaSafetyEngine.watchdogTimeoutMsFor(TransportMode.FIREBASE_CLOUD, ActiveLinkSource.CLOUD_SYNC)
+        )
+        assertEquals(
+            10_000L,
+            ScadaSafetyEngine.watchdogTimeoutMsFor(TransportMode.LOCAL_WEBSOCKET, ActiveLinkSource.LOCAL_LAN)
+        )
+    }
+
+    @Test
+    fun `calibration ACK waits for explicit ESP32 confirmation and decimals format without truncation`() {
+        val payload = ScadaCommandPayload(
+            cmdId = "cal-01",
+            mode = SystemMode.AUTO,
+            relays = RelayStates(),
+            calibration = TankCalibration(tankHeightCm = 68.5f, blindSpotCm = 22.5f)
+        )
+        assertFalse(
+            ScadaSafetyEngine.isCommandConfirmed(PendingControlKey.CALIBRATION, payload, TelemetryData())
+        )
+        assertEquals("68", ScadaSafetyEngine.formatCalibrationNumber(68.0f))
+        assertEquals("68.5", ScadaSafetyEngine.formatCalibrationNumber(68.5f))
+        assertEquals("22.5", ScadaSafetyEngine.formatCalibrationNumber(22.5f))
+        assertEquals("500", ScadaSafetyEngine.formatCalibrationNumber(500.0f))
+    }
+
+    @Test
+    fun `isValidEsp32LocalIp accepts valid LAN IPv4 and rejects placeholders or malformed values`() {
+        assertTrue(ScadaSafetyEngine.isValidEsp32LocalIp("192.168.1.105"))
+        assertTrue(ScadaSafetyEngine.isValidEsp32LocalIp("10.0.0.42"))
+        assertTrue(ScadaSafetyEngine.isValidEsp32LocalIp("172.16.254.1"))
+        assertFalse(ScadaSafetyEngine.isValidEsp32LocalIp(""))
+        assertFalse(ScadaSafetyEngine.isValidEsp32LocalIp("0.0.0.0"))
+        assertFalse(ScadaSafetyEngine.isValidEsp32LocalIp("255.255.255.255"))
+        assertFalse(ScadaSafetyEngine.isValidEsp32LocalIp("192.168.1.999"))
+        assertFalse(ScadaSafetyEngine.isValidEsp32LocalIp("esp32.local"))
+        assertFalse(ScadaSafetyEngine.isValidEsp32LocalIp(null))
+    }
+
+    @Test
+    fun `resolveAutoOutletValve matches ESP32 Core 1 hysteresis at 15 pct cutoff and 20 pct reopen`() {
+        assertFalse(ScadaSafetyEngine.resolveAutoOutletValve(15.0f, currentlyOpen = true))
+        assertFalse(ScadaSafetyEngine.resolveAutoOutletValve(12.0f, currentlyOpen = true))
+        // Deadband 15%..20% preserves existing state
+        assertFalse(ScadaSafetyEngine.resolveAutoOutletValve(17.5f, currentlyOpen = false))
+        assertTrue(ScadaSafetyEngine.resolveAutoOutletValve(17.5f, currentlyOpen = true))
+        // Reopens cleanly at >= 20%
+        assertTrue(ScadaSafetyEngine.resolveAutoOutletValve(20.0f, currentlyOpen = false))
+        assertTrue(ScadaSafetyEngine.resolveAutoOutletValve(55.0f, currentlyOpen = false))
+    }
+
+    // --- 9. Email & Password Auth Validation & Error Mapping ---
+
+    @Test
+    fun `email and password auth validation rejects malformed inputs and accepts valid credentials`() {
+        assertNull(validateEmailAddress("operator@aquaintel.lk"))
+        assertNotNull(validateEmailAddress(""))
+        assertNotNull(validateEmailAddress("not-an-email"))
+
+        assertNull(validateEmailPasswordSignIn("operator@aquaintel.lk", "secret123"))
+        assertNotNull(validateEmailPasswordSignIn("operator@aquaintel.lk", ""))
+        assertNotNull(validateEmailPasswordSignIn("operator@aquaintel.lk", "12345"))
+
+        val disabledMsg = mapFirebaseAuthError(IllegalStateException("OPERATION_NOT_ALLOWED"))
+        assertTrue(disabledMsg.contains("Firebase Console"))
+        val badCredMsg = mapFirebaseAuthError(IllegalStateException("INVALID_LOGIN_CREDENTIALS"))
+        assertTrue(badCredMsg.contains("Incorrect email or password"))
+    }
 }
+

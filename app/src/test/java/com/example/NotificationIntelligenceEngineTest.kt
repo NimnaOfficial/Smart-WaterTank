@@ -20,7 +20,7 @@ import org.junit.Test
 class NotificationIntelligenceEngineTest {
 
     private val defaultCal = TankCalibration(
-        tankHeightCm = 100f,
+        tankHeightCm = 68f,
         blindSpotCm = 22f,
         tankCapacityLiters = 500f,
         autoFillStartPct = 30f,
@@ -40,7 +40,7 @@ class NotificationIntelligenceEngineTest {
 
     private fun sampleTelemetry(
         levelPct: Float = 60f,
-        distanceCm: Float = 53f,
+        distanceCm: Float = 40.4f,
         flowRateLpm: Float = 0f,
         fsmState: FsmState = FsmState.IDLE,
         relays: RelayStates = RelayStates(),

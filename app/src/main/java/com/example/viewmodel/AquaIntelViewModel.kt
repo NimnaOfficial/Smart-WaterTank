@@ -19,6 +19,7 @@ import com.example.data.models.CommandGuardResult
 import com.example.data.models.FaultCode
 import com.example.data.models.FaultStatus
 import com.example.data.models.FsmState
+import com.example.data.models.PairingDiagnostics
 import com.example.data.models.PendingControlKey
 import com.example.data.models.RelayChannel
 import com.example.data.models.RelayStates
@@ -105,7 +106,8 @@ data class DashboardUiState(
     val isAlarmMuted: Boolean = false,
     val isManualUnlocked: Boolean = false,
     val isPumpBlockedReason: String? = null,
-    val isInletCloseBlocked: Boolean = false
+    val isInletCloseBlocked: Boolean = false,
+    val pairingDiagnostics: PairingDiagnostics = PairingDiagnostics()
 )
 
 class AquaIntelViewModel(application: Application) : AndroidViewModel(application) {
@@ -135,6 +137,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     private val _activeMacroStatus = MutableStateFlow<String?>(null)
     private val _pendingControl = MutableStateFlow<PendingControlKey?>(null)
     private val _isAlarmMuted = MutableStateFlow(false)
+    private val _pairingDiagnostics = MutableStateFlow(PairingDiagnostics())
     private val _floatingBanner = MutableStateFlow<FloatingNotificationBanner?>(null)
     val floatingBanner: StateFlow<FloatingNotificationBanner?> = _floatingBanner.asStateFlow()
     private val _highlightFaultCode = MutableStateFlow<String?>(null)
@@ -153,12 +156,14 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
     // Independent monotonic timestamps for Cloud <-> LAN seamless auto-failover
     private var lastCloudServerElapsedMs: Long = 0L
+    private var lastCloudConnectStartedElapsedMs: Long = 0L
     private var lastLanPacketElapsedMs: Long = 0L
     private var lastSimPacketElapsedMs: Long = 0L
     private var lastSnapshotSavedElapsedMs: Long = 0L
     private var lastServerCloudTelemetry: TelemetryData? = null
     private var lastConnectedCloudKey: String = ""
     private var lastConnectedWsEndpoint: String = ""
+    private var lastAutoSavedLanIp: String = ""
     private var lanFailoverActive: Boolean = false
     private var dryRunSecondsTracker: Int = 0
 
@@ -192,7 +197,8 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         _isAuthLoading,
         _isLoopbackRunning,
         _activeMacroStatus,
-        _isAlarmMuted
+        _isAlarmMuted,
+        _pairingDiagnostics
     ) { values ->
         val tel = values[0] as TelemetryData
         val wd = values[1] as WatchdogState
@@ -205,6 +211,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         val loopbackRunning = values[8] as Boolean
         val macroStatus = values[9] as String?
         val muted = values[10] as Boolean
+        val pairing = values[11] as PairingDiagnostics
 
         val cal = cfg.calibration
         val authReq = cfg.transportMode == TransportMode.FIREBASE_CLOUD && !user.isSignedIn
@@ -252,7 +259,8 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             isAlarmMuted = muted,
             isManualUnlocked = manualUnlocked,
             isPumpBlockedReason = pumpBlockedReason,
-            isInletCloseBlocked = manualUnlocked && tel.relays.inValve && tel.relays.pump
+            isInletCloseBlocked = manualUnlocked && tel.relays.inValve && tel.relays.pump,
+            pairingDiagnostics = pairing
         )
     }
         .distinctUntilChanged()
@@ -265,8 +273,8 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     init {
         startWatchdogAndFailoverTicker()
 
-        // 1. Observe Firebase Auth state
-        viewModelScope.launch {
+        // 1. Observe Firebase Auth state off the main thread to avoid cold-start IPC/disk stalls
+        viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 Firebase.auth.authStateFlow().collect { firebaseUser ->
                     _authUser.value = firebaseUser.toCloudAuthUser()
@@ -343,6 +351,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                             lastConnectedCloudKey = ""
                             lastConnectedWsEndpoint = ""
                             lastServerCloudTelemetry = null
+                            lastCloudConnectStartedElapsedMs = 0L
                             _connectionState.value = ConnectionState.CONNECTED
                             _systemMetrics.value = SystemMetrics(latencyMs = 8L, activeLink = ActiveLinkSource.SIMULATOR)
                             if (prevConfig.transportMode != TransportMode.SIMULATOR || simulationJob == null) {
@@ -357,6 +366,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                             lanFailoverActive = false
                             lastConnectedCloudKey = ""
                             lastServerCloudTelemetry = null
+                            lastCloudConnectStartedElapsedMs = 0L
                             val endpoint = "${config.serverIp.trim()}:${config.serverPort}"
                             if (config.serverIp.isNotBlank() &&
                                 (endpoint != lastConnectedWsEndpoint || prevConfig.transportMode != TransportMode.LOCAL_WEBSOCKET)
@@ -374,6 +384,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                                 lastConnectedCloudKey = ""
                                 lastServerCloudTelemetry = null
                                 lastCloudServerElapsedMs = 0L
+                                lastCloudConnectStartedElapsedMs = 0L
                                 _connectionState.value = ConnectionState.AUTH_REQUIRED
                             } else {
                                 val cloudKey = "${user.uid}|${config.deviceId.trim()}|${config.esp32AuthUid.trim()}"
@@ -381,6 +392,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                                     lastConnectedCloudKey = cloudKey
                                     lastServerCloudTelemetry = null
                                     lastCloudServerElapsedMs = 0L
+                                    lastCloudConnectStartedElapsedMs = SystemClock.elapsedRealtime()
                                     firebaseClient?.connectDevice(config.deviceId, config.esp32AuthUid)
                                 }
                             }
@@ -397,6 +409,13 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     (mode == TransportMode.FIREBASE_CLOUD && lanFailoverActive)
                 if (!acceptLan) return@collect
                 if (event is TransportEvent.RawJsonMessage) {
+                    val ack = withContext(Dispatchers.Default) {
+                        TelemetryJsonParser.parseCommandAck(event.json)
+                    }
+                    if (ack != null) {
+                        handleCommandStatus(cmdId = ack.cmdId, status = ack.status, transportLabel = "LAN")
+                        return@collect
+                    }
                     val parsed = withContext(Dispatchers.Default) {
                         TelemetryJsonParser.parseJsonTelemetry(event.json, _appConfig.value.calibration)
                     } ?: return@collect
@@ -410,13 +429,18 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        // 5. Collect Firebase Cloud Firestore telemetry, calibration & command status
+        // 5. Collect Firebase Cloud Firestore telemetry, pairing diagnostics, calibration & command status
         firebaseClient?.let { fb ->
             viewModelScope.launch {
                 fb.connectionState.collect { state ->
                     if (_appConfig.value.transportMode == TransportMode.FIREBASE_CLOUD && !lanFailoverActive) {
                         _connectionState.value = state
                     }
+                }
+            }
+            viewModelScope.launch {
+                fb.pairingDiagnostics.collect { diag ->
+                    _pairingDiagnostics.value = diag
                 }
             }
             viewModelScope.launch {
@@ -468,7 +492,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     TransportMode.LOCAL_WEBSOCKET -> {
                         val staleMs = if (lastLanPacketElapsedMs > 0L) now - lastLanPacketElapsedMs else Long.MAX_VALUE
                         val staleSec = if (lastLanPacketElapsedMs > 0L) staleMs / 1000L else 0L
-                        val offline = wsClient.connectionState.value != ConnectionState.CONNECTED || staleMs > OFFLINE_WATCHDOG_MS
+                        val offline = wsClient.connectionState.value != ConnectionState.CONNECTED || staleMs > ScadaSafetyEngine.LAN_WATCHDOG_MS
                         _connectionState.value = wsClient.connectionState.value
                         _watchdogState.value = WatchdogState(offline, staleSec, lastLanPacketElapsedMs, false)
                         _systemMetrics.value = _systemMetrics.value.copy(
@@ -480,12 +504,24 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     TransportMode.FIREBASE_CLOUD -> {
                         val cloudAgeMs = if (lastCloudServerElapsedMs > 0L) now - lastCloudServerElapsedMs else Long.MAX_VALUE
                         val lanAgeMs = if (lastLanPacketElapsedMs > 0L) now - lastLanPacketElapsedMs else Long.MAX_VALUE
-                        val cloudFresh = _authUser.value.isSignedIn && cloudAgeMs <= OFFLINE_WATCHDOG_MS
-                        val lanFresh = lanFailoverActive && lanAgeMs <= OFFLINE_WATCHDOG_MS
+                        val cloudFresh = _authUser.value.isSignedIn && cloudAgeMs <= ScadaSafetyEngine.CLOUD_WATCHDOG_MS
+                        val lanFresh = lanFailoverActive && lanAgeMs <= ScadaSafetyEngine.LAN_WATCHDOG_MS
 
-                        // Auto-failover to Local LAN WebSocket if Cloud stalls/drops & local IP is known
+                        // Only initiate Cloud -> LAN auto-failover after Cloud has either gone stale (>15s)
+                        // OR failed to deliver its first snapshot within the 12s cold-start grace window.
+                        val cloudStalled = lastCloudServerElapsedMs > 0L && cloudAgeMs > ScadaSafetyEngine.CLOUD_WATCHDOG_MS
+                        val coldStartTimedOut = lastCloudServerElapsedMs == 0L &&
+                            lastCloudConnectStartedElapsedMs > 0L &&
+                            (now - lastCloudConnectStartedElapsedMs) >= ScadaSafetyEngine.CLOUD_CONNECT_FAILOVER_GRACE_MS
+
                         val knownLanIp = _telemetry.value.system.localIp.ifBlank { cfg.serverIp }.trim()
-                        if (!cloudFresh && cfg.autoFailoverEnabled && knownLanIp.isNotEmpty() && !lanFailoverActive) {
+                        if (_authUser.value.isSignedIn &&
+                            !cloudFresh &&
+                            (cloudStalled || coldStartTimedOut) &&
+                            cfg.autoFailoverEnabled &&
+                            ScadaSafetyEngine.isValidEsp32LocalIp(knownLanIp) &&
+                            !lanFailoverActive
+                        ) {
                             lanFailoverActive = true
                             wsClient.connect(knownLanIp, cfg.serverPort)
                             recordActivityLog("Cloud stale — initiating automatic LOCAL LAN failover ($knownLanIp)", "WARNING")
@@ -511,6 +547,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 // Live Dry-Run Protection Monitor (Pump ON & flow < 0.2 L/min for > 5 seconds)
+                // On real hardware ESP32 Core 1 trips at 5s; wait +2s grace before synthesizing a local fallback fault.
                 if (!_watchdogState.value.isOffline) {
                     val cur = _telemetry.value
                     val (nextDrySec, tripped) = ScadaSafetyEngine.evaluateDryRun(
@@ -519,7 +556,12 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                         previousElapsedSec = dryRunSecondsTracker
                     )
                     dryRunSecondsTracker = nextDrySec
-                    if (tripped && !cur.faults.active) {
+                    val shouldSynthesizeLocalTrip = if (cfg.transportMode == TransportMode.SIMULATOR) {
+                        tripped
+                    } else {
+                        nextDrySec > ScadaSafetyEngine.DRY_RUN_TRIP_SECONDS + 2
+                    }
+                    if (shouldSynthesizeLocalTrip && !cur.faults.active) {
                         val faulted = cur.copy(
                             fsmState = FsmState.FAULT,
                             faults = FaultStatus(
@@ -602,7 +644,23 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
 
         hasReceivedAnyLivePacket = true
         when (source) {
-            ActiveLinkSource.CLOUD_SYNC -> lastCloudServerElapsedMs = now
+            ActiveLinkSource.CLOUD_SYNC -> {
+                lastCloudServerElapsedMs = now
+                // Auto-persist ESP32's live Wi-Fi IPv4 address for seamless Local LAN failover & reconnect
+                val discoveredIp = incoming.system.localIp.trim()
+                val currentSavedIp = _appConfig.value.serverIp.trim()
+                if (ScadaSafetyEngine.isValidEsp32LocalIp(discoveredIp) &&
+                    discoveredIp != currentSavedIp &&
+                    discoveredIp != lastAutoSavedLanIp
+                ) {
+                    lastAutoSavedLanIp = discoveredIp
+                    val savedPort = _appConfig.value.serverPort
+                    viewModelScope.launch(Dispatchers.IO) {
+                        prefsRepo.updateServerEndpoint(discoveredIp, savedPort)
+                    }
+                    recordActivityLog("Auto-saved ESP32 LAN IP ($discoveredIp) from Cloud telemetry", "INFO")
+                }
+            }
             ActiveLinkSource.LOCAL_LAN -> lastLanPacketElapsedMs = now
             ActiveLinkSource.SIMULATOR -> lastSimPacketElapsedMs = now
             ActiveLinkSource.OFFLINE -> Unit
@@ -644,18 +702,26 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun handleCloudCommandStatus(statusEvent: TransportEvent.CloudCommandStatus) {
+        handleCommandStatus(
+            cmdId = statusEvent.cmdId,
+            status = statusEvent.status,
+            transportLabel = "CLOUD"
+        )
+    }
+
+    private fun handleCommandStatus(cmdId: String, status: String, transportLabel: String) {
         val activePayload = pendingCommandPayload ?: return
-        if (statusEvent.cmdId != activePayload.cmdId) return
+        if (cmdId != activePayload.cmdId) return
         clearPendingControl()
-        if (statusEvent.status == "EXECUTED") {
+        if (status == "EXECUTED") {
             emitToast("ESP32 confirmed command")
         } else {
             emitToast("ESP32 rejected command — check hardware interlocks")
-            recordActivityLog("ESP32 REJECTED command [${statusEvent.cmdId}]", "WARNING")
+            recordActivityLog("ESP32 REJECTED [$transportLabel] command [$cmdId]", "WARNING")
         }
     }
 
-    // --- Hardware-ACK Optimistic Controls (3500 ms Timeout Rollback) ---
+    // --- Hardware-ACK Optimistic Controls (Adaptive 6.5s Cloud / 3.5s LAN Timeout Rollback) ---
 
     fun setSystemMode(targetMode: SystemMode) {
         if (targetMode == SystemMode.SAFE_LOCK) return
@@ -663,8 +729,13 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             emitToast("Hardware Offline — mode switching locked.")
             return
         }
-        val key = if (targetMode == SystemMode.MANUAL) PendingControlKey.MODE_MANUAL else PendingControlKey.MODE_AUTO
         val current = _telemetry.value
+        val activeFault = current.effectiveFault(_appConfig.value.calibration)
+        if (current.isSafeLock || activeFault.active) {
+            emitToast("Safe Lock active — reset fault before switching mode.")
+            return
+        }
+        val key = if (targetMode == SystemMode.MANUAL) PendingControlKey.MODE_MANUAL else PendingControlKey.MODE_AUTO
         dispatchUnifiedCommand(
             controlKey = key,
             mode = targetMode,
@@ -752,22 +823,29 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         val safe = calibration.sanitized()
+        val hStr = ScadaSafetyEngine.formatCalibrationNumber(safe.tankHeightCm)
+        val bStr = ScadaSafetyEngine.formatCalibrationNumber(safe.blindSpotCm)
+        val capStr = ScadaSafetyEngine.formatCalibrationNumber(safe.tankCapacityLiters)
+        val startStr = ScadaSafetyEngine.formatCalibrationNumber(safe.autoFillStartPct)
+        val stopStr = ScadaSafetyEngine.formatCalibrationNumber(safe.autoFillStopPct)
         viewModelScope.launch {
             prefsRepo.updateCalibration(safe)
             val cfg = _appConfig.value
-            if (cfg.transportMode == TransportMode.FIREBASE_CLOUD && _authUser.value.isSignedIn) {
-                firebaseClient?.saveCalibration(cfg.deviceId, safe)
+            val cloudSaved = if (cfg.transportMode == TransportMode.FIREBASE_CLOUD && _authUser.value.isSignedIn) {
+                firebaseClient?.saveCalibration(cfg.deviceId, safe)?.isSuccess == true
+            } else {
+                false
             }
             recordActivityLog(
-                "CALIBRATION saved: H=${safe.tankHeightCm.toInt()}cm, Blind=${safe.blindSpotCm.toInt()}cm, Cap=${safe.tankCapacityLiters.toInt()}L (${safe.autoFillStartPct.toInt()}%–${safe.autoFillStopPct.toInt()}%)",
+                "CALIBRATION saved: H=${hStr}cm, Blind=${bStr}cm, Cap=${capStr}L (${startStr}%–${stopStr}%)",
                 "INFO"
             )
             mirrorCriticalEvent(
                 "CALIBRATION_UPDATE",
-                "Tank calibration synced (${safe.tankHeightCm.toInt()}cm / ${safe.tankCapacityLiters.toInt()}L)",
+                "Tank calibration synced (${hStr}cm / ${capStr}L)",
                 _telemetry.value
             )
-            val calSummary = "H=${safe.tankHeightCm.toInt()}cm • Blind=${safe.blindSpotCm.toInt()}cm • ${safe.tankCapacityLiters.toInt()}L (${safe.autoFillStartPct.toInt()}%–${safe.autoFillStopPct.toInt()}%)"
+            val calSummary = "H=${hStr}cm • Blind=${bStr}cm • ${capStr}L (${startStr}%–${stopStr}%)"
             dispatchExplicitNotification(
                 NotificationEvent(
                     dedupKey = "SYNC_CALIBRATION_SAVED",
@@ -791,8 +869,10 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     calibration = safe,
                     logLabel = "Sync Calibration -> ESP32"
                 )
+            } else if (cloudSaved) {
+                emitToast("Calibration saved locally & to Cloud (syncs when ESP32 reconnects)")
             } else {
-                emitToast("Calibration saved locally & to Cloud")
+                emitToast("Calibration saved locally (syncs when connected)")
             }
         }
     }
@@ -827,7 +907,11 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                     calibration = cal,
                     logLabel = "Safe Fill Macro (MANUAL + IN1 + IN3)"
                 )
-                withTimeoutOrNull(HARDWARE_ACK_TIMEOUT_MS) {
+                val ackWindowMs = ScadaSafetyEngine.ackTimeoutMsFor(
+                    _appConfig.value.transportMode,
+                    _systemMetrics.value.activeLink
+                )
+                withTimeoutOrNull(ackWindowMs) {
                     _telemetry.first { it.relays.inValve && it.relays.pump }
                 }
             } finally {
@@ -885,7 +969,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                         emitToast(ACK_TIMEOUT_TOAST)
                         return@launch
                     }
-                    awaitHardwareAckTimeout(cmdId, logLabel)
+                    awaitHardwareAckTimeout(cmdId, logLabel, ScadaSafetyEngine.LAN_ACK_TIMEOUT_MS)
                 }
 
                 else -> {
@@ -901,27 +985,23 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                         emitToast(ACK_TIMEOUT_TOAST)
                         return@launch
                     }
-                    if (controlKey == PendingControlKey.CALIBRATION) {
-                        clearPendingControl()
-                        emitToast("Calibration saved to Firestore & queued for ESP32")
-                        return@launch
-                    }
-                    awaitHardwareAckTimeout(cmdId, logLabel)
+                    awaitHardwareAckTimeout(cmdId, logLabel, ScadaSafetyEngine.CLOUD_ACK_TIMEOUT_MS)
                 }
             }
         }
     }
 
-    private suspend fun awaitHardwareAckTimeout(cmdId: String, logLabel: String) {
-        delay(HARDWARE_ACK_TIMEOUT_MS)
+    private suspend fun awaitHardwareAckTimeout(cmdId: String, logLabel: String, timeoutMs: Long) {
+        delay(timeoutMs)
         if (pendingCommandPayload?.cmdId == cmdId) {
+            val secLabel = "%.1fs".format(timeoutMs / 1000.0)
             clearPendingControl()
             emitToast(ACK_TIMEOUT_TOAST)
-            recordActivityLog("ACK TIMEOUT (3500ms) [$logLabel] — reverted to ESP32 state", "WARNING")
+            recordActivityLog("ACK TIMEOUT (${timeoutMs}ms) [$logLabel] — reverted to ESP32 state", "WARNING")
             dispatchExplicitNotification(
                 NotificationEvent(
                     dedupKey = "SYNC_ACK_TIMEOUT",
-                    title = "Command ACK Timeout (3.5s)",
+                    title = "Command ACK Timeout ($secLabel)",
                     body = "ESP32 did not confirm [$logLabel]. Control state reverted to live hardware.",
                     category = NotificationCategory.SYSTEM_SYNC,
                     severity = NotificationSeverity.HIGH,
@@ -1016,6 +1096,26 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             prefsRepo.updateServerEndpoint(cleanIp, port)
             emitToast("Local LAN endpoint saved ($cleanIp)")
+        }
+    }
+
+    fun switchToDiscoveredLan(ip: String) {
+        val targetIp = ip.trim().ifBlank { _appConfig.value.serverIp.trim() }
+        if (targetIp.isEmpty()) {
+            emitToast("No ESP32 Local IP discovered yet")
+            return
+        }
+        viewModelScope.launch {
+            val port = _appConfig.value.serverPort
+            prefsRepo.updateServerEndpoint(targetIp, port)
+            if (_appConfig.value.transportMode == TransportMode.LOCAL_WEBSOCKET) {
+                wsClient.connect(targetIp, port)
+                emitToast("Reconnecting Local LAN ($targetIp)...")
+            } else {
+                prefsRepo.updateTransportMode(TransportMode.LOCAL_WEBSOCKET)
+                recordActivityLog("Switched to Local LAN WebSocket ($targetIp:$port)", "INFO")
+                emitToast("Switching to Local LAN ($targetIp)")
+            }
         }
     }
 
@@ -1285,7 +1385,12 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                         nextLevel = (cur.levelPercent + (deltaLiters / activeCal.tankCapacityLiters) * 100f * 14f)
                             .coerceAtMost(100f)
                         nextFsm = FsmState.FILLING
-                        if (cur.mode == SystemMode.AUTO && nextLevel >= activeCal.autoFillStopPct) {
+                        val autoStopTarget = minOf(activeCal.autoFillStopPct, ScadaSafetyEngine.OVERFLOW_PUMP_BLOCK_PCT)
+                        if (cur.mode == SystemMode.AUTO && nextLevel >= autoStopTarget) {
+                            nextRelays = nextRelays.copy(inValve = false, pump = false)
+                            nextFlow = 0f
+                            nextFsm = FsmState.FULL
+                        } else if (nextLevel >= ScadaSafetyEngine.OVERFLOW_PUMP_BLOCK_PCT) {
                             nextRelays = nextRelays.copy(inValve = false, pump = false)
                             nextFlow = 0f
                             nextFsm = FsmState.FULL
@@ -1298,13 +1403,25 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
                         nextLevel = (cur.levelPercent - (deltaLiters / activeCal.tankCapacityLiters) * 100f * 12f)
                             .coerceAtLeast(5f)
                         nextFsm = FsmState.DRAINING
-                        if (cur.mode == SystemMode.AUTO && nextLevel <= activeCal.autoFillStartPct) {
-                            nextRelays = nextRelays.copy(inValve = true, pump = true, outValve = false)
-                            nextFsm = FsmState.FILLING
+                        if (cur.mode == SystemMode.AUTO) {
+                            val nextOut = ScadaSafetyEngine.resolveAutoOutletValve(nextLevel, nextRelays.outValve)
+                            nextRelays = nextRelays.copy(outValve = nextOut)
+                            if (nextLevel <= activeCal.autoFillStartPct) {
+                                nextRelays = nextRelays.copy(inValve = true, pump = true, outValve = nextOut)
+                                nextFsm = FsmState.FILLING
+                            } else if (!nextOut) {
+                                nextFlow = 0f
+                                nextFsm = FsmState.IDLE
+                            }
                         }
                     } else {
                         nextFlow = 0f
-                        nextFsm = if (nextLevel >= activeCal.autoFillStopPct) FsmState.FULL else FsmState.IDLE
+                        if (cur.mode == SystemMode.AUTO && nextLevel >= ScadaSafetyEngine.AUTO_OUTLET_REOPEN_PCT && simScenario == BenchScenario.LIVE_DRAINING) {
+                            nextRelays = nextRelays.copy(outValve = true)
+                            nextFsm = FsmState.DRAINING
+                        } else {
+                            nextFsm = if (nextLevel >= activeCal.autoFillStopPct) FsmState.FULL else FsmState.IDLE
+                        }
                     }
                 }
 
@@ -1365,10 +1482,15 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
             }
             payload.mode == SystemMode.AUTO -> {
                 val shouldFill = cur.levelPercent <= payload.calibration.autoFillStartPct
+                val nextOut = ScadaSafetyEngine.resolveAutoOutletValve(cur.levelPercent, cur.relays.outValve)
                 cur.copy(
                     mode = SystemMode.AUTO,
-                    fsmState = if (shouldFill) FsmState.FILLING else FsmState.IDLE,
-                    relays = if (shouldFill) cur.relays.copy(inValve = true, pump = true) else cur.relays.copy(inValve = false, pump = false)
+                    fsmState = if (shouldFill) FsmState.FILLING else if (nextOut) FsmState.DRAINING else FsmState.IDLE,
+                    relays = if (shouldFill) {
+                        cur.relays.copy(inValve = true, pump = true, outValve = nextOut)
+                    } else {
+                        cur.relays.copy(inValve = false, pump = false, outValve = nextOut)
+                    }
                 )
             }
             else -> cur.copy(
@@ -1402,6 +1524,7 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
         lastFcmSyncedKey = ""
         lastServerCloudTelemetry = null
         lastCloudServerElapsedMs = 0L
+        lastCloudConnectStartedElapsedMs = 0L
         _connectionState.value = ConnectionState.AUTH_REQUIRED
     }
 
@@ -1786,8 +1909,6 @@ class AquaIntelViewModel(application: Application) : AndroidViewModel(applicatio
     private companion object {
         const val TAG = "AquaIntelVM"
         const val OFFLINE_WATCHDOG_SEC = 10L
-        const val OFFLINE_WATCHDOG_MS = 10_000L
-        const val HARDWARE_ACK_TIMEOUT_MS = 3_500L
         const val FLOATING_PILL_AUTO_DISMISS_MS = 4_500L
         const val ACK_TIMEOUT_TOAST = "Command not acknowledged by ESP32. Check connection."
         const val DB_PRUNE_INTERVAL = 50

@@ -30,10 +30,6 @@ class AquaNotificationManager(private val context: Context) {
     private val nm = NotificationManagerCompat.from(appContext)
     private val recentNonCriticalLines = CopyOnWriteArrayList<String>()
 
-    init {
-        AquaNotificationChannels.registerAll(appContext)
-    }
-
     fun hasNotificationPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(

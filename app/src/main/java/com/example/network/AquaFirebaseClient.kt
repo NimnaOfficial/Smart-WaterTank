@@ -6,6 +6,7 @@ import com.example.R
 import com.example.data.models.FaultCode
 import com.example.data.models.FaultStatus
 import com.example.data.models.FsmState
+import com.example.data.models.PairingDiagnostics
 import com.example.data.models.RelayStates
 import com.example.data.models.ScadaCommandPayload
 import com.example.data.models.SystemMode
@@ -45,15 +46,20 @@ import kotlinx.coroutines.withContext
  * - devices/{deviceId}/live/calibration (authoritative Tank & Ultrasonic calibration)
  * - devices/{deviceId}/events/{eventId} (immutable critical safety audit log)
  */
-class AquaFirebaseClient(
-    private val db: FirebaseFirestore
+class AquaFirebaseClient private constructor(
+    private val dbProvider: () -> FirebaseFirestore
 ) : AquaTransport {
 
-    constructor(context: Context) : this(
+    constructor(db: FirebaseFirestore) : this({ db })
+
+    constructor(context: Context) : this({
+        val appContext = context.applicationContext
         FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
+            appContext.getString(R.string.firestore_database_id)
         )
-    )
+    })
+
+    private val db: FirebaseFirestore by lazy { dbProvider() }
 
     private val clientLock = Any()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -71,6 +77,9 @@ class AquaFirebaseClient(
 
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     override val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+
+    private val _pairingDiagnostics = MutableStateFlow(PairingDiagnostics())
+    val pairingDiagnostics: StateFlow<PairingDiagnostics> = _pairingDiagnostics.asStateFlow()
 
     private val _events = Channel<TransportEvent>(Channel.BUFFERED)
     override val events: Flow<TransportEvent> = _events.receiveAsFlow()
@@ -98,38 +107,39 @@ class AquaFirebaseClient(
             return
         }
 
-        val uid = currentUserIdOrNull()
-        if (uid == null) {
-            synchronized(clientLock) {
-                detachListenersLocked()
-                activeDeviceId = null
-            }
-            _connectionState.value = ConnectionState.AUTH_REQUIRED
-            return
-        }
-
         synchronized(clientLock) {
             detachListenersLocked()
             activeDeviceId = cleanDeviceId
             _connectionState.value = ConnectionState.CONNECTING
-        }
-
-        connectJob = scope.launch {
-            val registryResult = ensureDeviceRegistry(cleanDeviceId, uid, esp32AuthUid.trim())
-            if (registryResult.isFailure) {
-                val errMsg = registryResult.exceptionOrNull()?.message ?: "Device authorization failed"
-                synchronized(clientLock) {
-                    if (activeDeviceId == cleanDeviceId) {
-                        _connectionState.value = ConnectionState.ERROR
+            connectJob = scope.launch {
+                val uid = currentUserIdOrNull()
+                if (uid == null) {
+                    synchronized(clientLock) {
+                        if (activeDeviceId == cleanDeviceId) {
+                            detachListenersLocked()
+                            activeDeviceId = null
+                            _connectionState.value = ConnectionState.AUTH_REQUIRED
+                        }
                     }
+                    return@launch
                 }
-                _events.send(TransportEvent.TransportError(errMsg))
-                return@launch
-            }
 
-            synchronized(clientLock) {
-                if (activeDeviceId != cleanDeviceId) return@launch
-                attachListenersLocked(cleanDeviceId)
+                val registryResult = ensureDeviceRegistry(cleanDeviceId, uid, esp32AuthUid.trim())
+                if (registryResult.isFailure) {
+                    val errMsg = registryResult.exceptionOrNull()?.message ?: "Device authorization failed"
+                    synchronized(clientLock) {
+                        if (activeDeviceId == cleanDeviceId) {
+                            _connectionState.value = ConnectionState.ERROR
+                        }
+                    }
+                    _events.send(TransportEvent.TransportError(errMsg))
+                    return@launch
+                }
+
+                synchronized(clientLock) {
+                    if (activeDeviceId != cleanDeviceId) return@launch
+                    attachListenersLocked(cleanDeviceId)
+                }
             }
         }
     }
@@ -154,6 +164,15 @@ class AquaFirebaseClient(
                 )
                 docRef.set(payload).await()
                 cachedAuthorizedUids = authorized
+                _pairingDiagnostics.value = PairingDiagnostics(
+                    deviceId = deviceId,
+                    deviceRegistered = true,
+                    isOwner = true,
+                    esp32UidConfigured = esp32AuthUid,
+                    esp32UidAuthorized = esp32AuthUid.isNotBlank() && esp32AuthUid in authorized,
+                    authorizedCount = authorized.size,
+                    lastError = null
+                )
                 Log.d(TAG, "Claimed device registry at $path")
                 Result.success(Unit)
             } else {
@@ -179,12 +198,30 @@ class AquaFirebaseClient(
                         )
                     ).await()
                 }
+                _pairingDiagnostics.value = PairingDiagnostics(
+                    deviceId = deviceId,
+                    deviceRegistered = true,
+                    isOwner = (existingOwner == ownerUid),
+                    esp32UidConfigured = esp32AuthUid,
+                    esp32UidAuthorized = esp32AuthUid.isNotBlank() && esp32AuthUid in desiredAuth,
+                    authorizedCount = desiredAuth.size,
+                    lastError = null
+                )
                 Result.success(Unit)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
+            _pairingDiagnostics.value = PairingDiagnostics(
+                deviceId = deviceId,
+                deviceRegistered = false,
+                isOwner = false,
+                esp32UidConfigured = esp32AuthUid,
+                esp32UidAuthorized = false,
+                authorizedCount = 0,
+                lastError = e.message ?: "Device registry error"
+            )
             Result.failure(e)
         }
     }
@@ -270,7 +307,7 @@ class AquaFirebaseClient(
                 if (snapshot == null || !snapshot.exists()) return@addSnapshotListener
                 val data = snapshot.data ?: return@addSnapshotListener
                 val cal = TankCalibration(
-                    tankHeightCm = (data["tankHeightCm"] as? Number)?.toFloat() ?: 100f,
+                    tankHeightCm = (data["tankHeightCm"] as? Number)?.toFloat() ?: 68f,
                     blindSpotCm = (data["blindSpotCm"] as? Number)?.toFloat() ?: 22f,
                     tankCapacityLiters = (data["tankCapacityLiters"] as? Number)?.toFloat() ?: 500f,
                     autoFillStartPct = (data["autoFillStartPct"] as? Number)?.toFloat() ?: 30f,
@@ -369,6 +406,15 @@ class AquaFirebaseClient(
                         )
                     ).await()
                     cachedAuthorizedUids = authorized
+                    _pairingDiagnostics.value = PairingDiagnostics(
+                        deviceId = cleanDeviceId,
+                        deviceRegistered = true,
+                        isOwner = true,
+                        esp32UidConfigured = esp32Uid.trim(),
+                        esp32UidAuthorized = esp32Uid.trim().isNotBlank() && esp32Uid.trim() in authorized,
+                        authorizedCount = authorized.size,
+                        lastError = null
+                    )
                 } else {
                     val existingOwner = snapshot.getString("ownerUid").orEmpty()
                     if (existingOwner != uid) {
@@ -384,12 +430,24 @@ class AquaFirebaseClient(
                         )
                     ).await()
                     cachedAuthorizedUids = authorized
+                    _pairingDiagnostics.value = PairingDiagnostics(
+                        deviceId = cleanDeviceId,
+                        deviceRegistered = true,
+                        isOwner = true,
+                        esp32UidConfigured = esp32Uid.trim(),
+                        esp32UidAuthorized = esp32Uid.trim().isNotBlank() && esp32Uid.trim() in authorized,
+                        authorizedCount = authorized.size,
+                        lastError = null
+                    )
                 }
                 Result.success(Unit)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.UPDATE, path)
+                _pairingDiagnostics.value = _pairingDiagnostics.value.copy(
+                    lastError = e.message ?: "Failed to update authorized UIDs"
+                )
                 Result.failure(e)
             }
         }
@@ -682,6 +740,7 @@ class AquaFirebaseClient(
             detachListenersLocked()
             activeDeviceId = null
             _connectionState.value = ConnectionState.DISCONNECTED
+            _pairingDiagnostics.value = PairingDiagnostics()
         }
     }
 

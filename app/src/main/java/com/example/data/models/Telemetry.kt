@@ -2,7 +2,9 @@ package com.example.data.models
 
 import android.util.Log
 import androidx.compose.runtime.Immutable
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.round
 
 private const val TAG_TELEMETRY = "AquaTelemetry"
 
@@ -200,7 +202,7 @@ data class SystemTelemetry(
 
 @Immutable
 data class TankCalibration(
-    val tankHeightCm: Float = 100f,
+    val tankHeightCm: Float = 68f,
     val blindSpotCm: Float = 22f,
     val tankCapacityLiters: Float = 500f,
     val autoFillStartPct: Float = 30f,
@@ -365,6 +367,58 @@ object ScadaSafetyEngine {
     const val DRY_RUN_FLOW_THRESHOLD_LPM = 0.2f
     const val DRY_RUN_TRIP_SECONDS = 5
     const val OVERFLOW_PUMP_BLOCK_PCT = 98f
+    const val AUTO_OUTLET_CUTOFF_PCT = 15f
+    const val AUTO_OUTLET_REOPEN_PCT = 20f
+    const val CLOUD_ACK_TIMEOUT_MS = 6_500L
+    const val LAN_ACK_TIMEOUT_MS = 3_500L
+    const val CLOUD_WATCHDOG_MS = 15_000L
+    const val LAN_WATCHDOG_MS = 10_000L
+    const val CLOUD_CONNECT_FAILOVER_GRACE_MS = 12_000L
+
+    fun ackTimeoutMsFor(transportMode: TransportMode, activeLink: ActiveLinkSource): Long {
+        return if (transportMode == TransportMode.LOCAL_WEBSOCKET || activeLink == ActiveLinkSource.LOCAL_LAN) {
+            LAN_ACK_TIMEOUT_MS
+        } else {
+            CLOUD_ACK_TIMEOUT_MS
+        }
+    }
+
+    fun watchdogTimeoutMsFor(transportMode: TransportMode, activeLink: ActiveLinkSource): Long {
+        return if (transportMode == TransportMode.LOCAL_WEBSOCKET || activeLink == ActiveLinkSource.LOCAL_LAN) {
+            LAN_WATCHDOG_MS
+        } else {
+            CLOUD_WATCHDOG_MS
+        }
+    }
+
+    fun isValidEsp32LocalIp(raw: String?): Boolean {
+        val ip = raw?.trim() ?: return false
+        if (ip.isEmpty() || ip == "0.0.0.0" || ip == "255.255.255.255") return false
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            if (part.isEmpty() || part.length > 3 || !part.all { it.isDigit() }) return false
+            val num = part.toIntOrNull() ?: return false
+            num in 0..255
+        }
+    }
+
+    fun resolveAutoOutletValve(levelPercent: Float, currentlyOpen: Boolean): Boolean {
+        return when {
+            levelPercent <= AUTO_OUTLET_CUTOFF_PCT -> false
+            levelPercent >= AUTO_OUTLET_REOPEN_PCT -> true
+            else -> currentlyOpen
+        }
+    }
+
+    fun formatCalibrationNumber(value: Float): String {
+        val rounded = round(value * 10f) / 10f
+        return if (abs(rounded - rounded.toInt()) < 0.001f) {
+            rounded.toInt().toString()
+        } else {
+            String.format(Locale.US, "%.1f", rounded)
+        }
+    }
 
     fun validateRelayToggle(
         channel: RelayChannel,
@@ -478,7 +532,8 @@ object ScadaSafetyEngine {
             PendingControlKey.OUT_VALVE -> incoming.relays.outValve == payload.relays.outValve
             PendingControlKey.PUMP -> incoming.relays.pump == payload.relays.pump
             PendingControlKey.AUX -> incoming.relays.aux == payload.relays.aux
-            PendingControlKey.CALIBRATION -> true
+            // Calibration must wait for explicit ESP32 EXECUTED / REJECTED command ACK
+            PendingControlKey.CALIBRATION -> false
         }
     }
 
@@ -523,6 +578,17 @@ data class SystemMetrics(
     val latencyMs: Long = 0L,
     val activeLink: ActiveLinkSource = ActiveLinkSource.OFFLINE,
     val failoverActive: Boolean = false
+)
+
+@Immutable
+data class PairingDiagnostics(
+    val deviceId: String = "",
+    val deviceRegistered: Boolean = false,
+    val isOwner: Boolean = false,
+    val esp32UidConfigured: String = "",
+    val esp32UidAuthorized: Boolean = false,
+    val authorizedCount: Int = 0,
+    val lastError: String? = null
 )
 
 enum class BenchScenario(

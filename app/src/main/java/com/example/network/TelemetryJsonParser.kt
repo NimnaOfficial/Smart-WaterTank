@@ -11,10 +11,26 @@ import com.example.data.models.TankCalibration
 import com.example.data.models.TelemetryData
 import org.json.JSONObject
 
+data class CommandAckMessage(
+    val cmdId: String,
+    val status: String
+)
+
 /**
  * Pure JSON & Firestore Map parser/serializer for the unified ESP32 v13.0 data contract.
  */
 object TelemetryJsonParser {
+
+    fun parseCommandAck(rawJson: String): CommandAckMessage? {
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            if (obj.optString("type") != "command_ack") return null
+            val cmdId = obj.optString("cmdId").trim()
+            val status = obj.optString("status").trim().uppercase()
+            if (cmdId.isEmpty() || (status != "EXECUTED" && status != "REJECTED")) return null
+            CommandAckMessage(cmdId = cmdId, status = status)
+        }.getOrNull()
+    }
 
     fun parseJsonTelemetry(rawJson: String, calibration: TankCalibration): TelemetryData? {
         return runCatching {

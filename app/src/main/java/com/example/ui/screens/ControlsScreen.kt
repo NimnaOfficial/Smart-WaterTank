@@ -110,7 +110,10 @@ fun ControlsScreen(
             item(key = "controls_mode_card") {
                 val isSyncingAuto = uiState.pendingControl == PendingControlKey.MODE_AUTO
                 val isSyncingManual = uiState.pendingControl == PendingControlKey.MODE_MANUAL
-                val canSwitchMode = !uiState.watchdog.isOffline && uiState.pendingControl == null
+                val canSwitchMode = !uiState.watchdog.isOffline &&
+                    uiState.pendingControl == null &&
+                    !telemetry.isSafeLock &&
+                    !uiState.activeFault.active
 
                 GlassmorphicCard(
                     accentGlow = if (telemetry.mode == SystemMode.MANUAL) WarningAmber else LuminousCyan

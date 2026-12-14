@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -106,6 +107,12 @@ fun WaterTankVisualizer(
         else -> DeepSeaBlue
     }
 
+    val clipShape = remember { Path() }
+    val backPath = remember { Path() }
+    val frontPath = remember { Path() }
+    val crestPath = remember { Path() }
+    val guideDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -126,17 +133,16 @@ fun WaterTankVisualizer(
                 cornerRadius = CornerRadius(corner, corner)
             )
 
-            val clipShape = Path().apply {
-                addRoundRect(
-                    androidx.compose.ui.geometry.RoundRect(
-                        left = 0f,
-                        top = 0f,
-                        right = w,
-                        bottom = h,
-                        cornerRadius = CornerRadius(corner, corner)
-                    )
+            clipShape.rewind()
+            clipShape.addRoundRect(
+                androidx.compose.ui.geometry.RoundRect(
+                    left = 0f,
+                    top = 0f,
+                    right = w,
+                    bottom = h,
+                    cornerRadius = CornerRadius(corner, corner)
                 )
-            }
+            )
 
             clipPath(clipShape) {
                 // Top ultrasonic blind-spot safety zone (~14% top band visual cue)
@@ -156,40 +162,46 @@ fun WaterTankVisualizer(
                 val usableHeight = (h - blindZoneHeight).coerceAtLeast(h * 0.65f)
                 val waterSurfaceY = h - (animatedLevel / 100f) * usableHeight
                 val waveAmp = if (isFilling) 7.5.dp.toPx() else 4.dp.toPx()
+                val step = 14f
+                val twoPi = (2.0 * PI).toFloat()
 
                 // Back secondary wave
-                val backPath = Path().apply {
-                    moveTo(0f, h)
-                    val step = 10f
-                    var x = 0f
-                    while (x <= w + step) {
-                        val rad = (x / w) * 2.4f * PI.toFloat() + phaseSecondary
-                        val y = waterSurfaceY + sin(rad) * (waveAmp * 0.72f)
-                        lineTo(x, y)
-                        x += step
-                    }
-                    lineTo(w, h)
-                    close()
+                backPath.rewind()
+                backPath.moveTo(0f, h)
+                var x = 0f
+                while (x <= w + step) {
+                    val rad = (x / w) * 2.4f * PI.toFloat() + phaseSecondary
+                    val y = waterSurfaceY + sin(rad) * (waveAmp * 0.72f)
+                    backPath.lineTo(x, y)
+                    x += step
                 }
+                backPath.lineTo(w, h)
+                backPath.close()
                 drawPath(
                     path = backPath,
                     color = topLiquidColor.copy(alpha = 0.28f)
                 )
 
-                // Front primary luminous liquid wave
-                val frontPath = Path().apply {
-                    moveTo(0f, h)
-                    val step = 8f
-                    var x = 0f
-                    while (x <= w + step) {
-                        val rad = (x / w) * 2.0f * PI.toFloat() + phasePrimary
-                        val y = waterSurfaceY + sin(rad) * waveAmp
-                        lineTo(x, y)
-                        x += step
+                // Front primary luminous liquid wave + crest highlight
+                frontPath.rewind()
+                crestPath.rewind()
+                frontPath.moveTo(0f, h)
+                x = 0f
+                var started = false
+                while (x <= w + step) {
+                    val rad = (x / w) * twoPi + phasePrimary
+                    val y = waterSurfaceY + sin(rad) * waveAmp
+                    frontPath.lineTo(x, y)
+                    if (!started) {
+                        crestPath.moveTo(x, y)
+                        started = true
+                    } else {
+                        crestPath.lineTo(x, y)
                     }
-                    lineTo(w, h)
-                    close()
+                    x += step
                 }
+                frontPath.lineTo(w, h)
+                frontPath.close()
                 drawPath(
                     path = frontPath,
                     brush = Brush.verticalGradient(
@@ -201,24 +213,6 @@ fun WaterTankVisualizer(
                         endY = h
                     )
                 )
-
-                // Luminous surface crest highlight
-                val crestPath = Path().apply {
-                    val step = 8f
-                    var x = 0f
-                    var started = false
-                    while (x <= w + step) {
-                        val rad = (x / w) * 2.0f * PI.toFloat() + phasePrimary
-                        val y = waterSurfaceY + sin(rad) * waveAmp
-                        if (!started) {
-                            moveTo(x, y)
-                            started = true
-                        } else {
-                            lineTo(x, y)
-                        }
-                        x += step
-                    }
-                }
                 drawPath(
                     path = crestPath,
                     color = Color.White.copy(alpha = 0.45f),
@@ -226,7 +220,6 @@ fun WaterTankVisualizer(
                 )
 
                 // Auto-fill Stop & Start dashed guide lines
-                val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
                 val stopY = h - (calibration.autoFillStopPct / 100f) * usableHeight
                 val startY = h - (calibration.autoFillStartPct / 100f) * usableHeight
                 drawLine(
@@ -234,14 +227,14 @@ fun WaterTankVisualizer(
                     start = Offset(0f, stopY),
                     end = Offset(w, stopY),
                     strokeWidth = 1.dp.toPx(),
-                    pathEffect = dash
+                    pathEffect = guideDashEffect
                 )
                 drawLine(
                     color = WarningAmber.copy(alpha = 0.40f),
                     start = Offset(0f, startY),
                     end = Offset(w, startY),
                     strokeWidth = 1.dp.toPx(),
-                    pathEffect = dash
+                    pathEffect = guideDashEffect
                 )
             }
 

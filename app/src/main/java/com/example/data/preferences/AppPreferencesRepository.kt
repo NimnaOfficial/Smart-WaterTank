@@ -44,7 +44,7 @@ data class NotificationPreferences(
 data class AppConfig(
     val transportMode: TransportMode = TransportMode.FIREBASE_CLOUD,
     val deviceId: String = "aquaintel_01",
-    val esp32AuthUid: String = "",
+    val esp32AuthUid: String = AppPreferencesRepository.DEFAULT_ESP32_AUTH_UID,
     val serverIp: String = "192.168.1.105",
     val serverPort: Int = 80,
     val simulationMode: Boolean = false,
@@ -94,6 +94,7 @@ class AppPreferencesRepository(private val context: Context) {
 
         const val DEFAULT_PORT = 80
         const val DEFAULT_DEVICE_ID = "aquaintel_01"
+        const val DEFAULT_ESP32_AUTH_UID = "89HwEBkAIyarurEhK24EQ6AmGU42"
     }
 
     val appConfig: Flow<AppConfig> = context.dataStore.data
@@ -113,7 +114,7 @@ class AppPreferencesRepository(private val context: Context) {
                 else -> TransportMode.FIREBASE_CLOUD
             }
             val calibration = TankCalibration(
-                tankHeightCm = prefs[CAL_TANK_HEIGHT_KEY] ?: 100f,
+                tankHeightCm = prefs[CAL_TANK_HEIGHT_KEY] ?: 68f,
                 blindSpotCm = prefs[CAL_BLIND_SPOT_KEY] ?: 22f,
                 tankCapacityLiters = prefs[CAL_CAPACITY_KEY] ?: 500f,
                 autoFillStartPct = prefs[CAL_START_PCT_KEY] ?: 30f,
@@ -136,7 +137,7 @@ class AppPreferencesRepository(private val context: Context) {
             AppConfig(
                 transportMode = resolvedMode,
                 deviceId = (prefs[DEVICE_ID_KEY] ?: DEFAULT_DEVICE_ID).trim().ifEmpty { DEFAULT_DEVICE_ID },
-                esp32AuthUid = (prefs[ESP32_AUTH_UID_KEY] ?: "").trim(),
+                esp32AuthUid = (prefs[ESP32_AUTH_UID_KEY] ?: DEFAULT_ESP32_AUTH_UID).trim().ifEmpty { DEFAULT_ESP32_AUTH_UID },
                 serverIp = (prefs[SERVER_IP_KEY] ?: "192.168.1.105").trim(),
                 serverPort = (prefs[SERVER_PORT_KEY] ?: DEFAULT_PORT).coerceIn(1, 65535),
                 simulationMode = resolvedMode == TransportMode.SIMULATOR,

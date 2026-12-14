@@ -52,12 +52,15 @@ import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.auth.attemptAutoSignIn
+import com.example.auth.onEmailPasswordSignInClicked
+import com.example.auth.onForgotPasswordClicked
 import com.example.auth.onGoogleSignInClicked
 import com.example.auth.signOutSafely
 import com.example.data.models.SmartQuickAction
 import com.example.notifications.AquaNotificationBus
 import com.example.notifications.NotificationInlineAction
 import com.example.notifications.NotificationTargetTab
+import com.example.ui.components.CloudSignInDialog
 import com.example.ui.components.FloatingNotificationPill
 import com.example.ui.components.VirtualLedHeader
 import com.example.ui.screens.AnalyticsLogsScreen
@@ -73,6 +76,7 @@ import com.example.ui.theme.OledCanvas
 import com.example.ui.theme.ProPurple
 import com.example.ui.theme.TextSecondary
 import com.example.viewmodel.AquaIntelViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 
 private const val TAB_DASHBOARD = "DASHBOARD"
@@ -142,8 +146,9 @@ class MainActivity : ComponentActivity() {
                 val highlightedFaultCode by viewModel.highlightFaultCode.collectAsStateWithLifecycle()
                 val deepLink by pendingDeepLink.collectAsStateWithLifecycle()
 
-                // Silent CredentialManager restore on startup
+                // Silent CredentialManager restore deferred slightly past first frame so SurfaceSyncGroup never stalls
                 LaunchedEffect(Unit) {
+                    delay(400L)
                     attemptAutoSignIn(
                         context = context,
                         credentialManager = credentialManager,
@@ -178,10 +183,77 @@ class MainActivity : ComponentActivity() {
                 val onSimFailoverPill = remember(viewModel) { viewModel::simulateFailoverPillNotification }
                 val onSimSmartLeakAdvisor = remember(viewModel) { viewModel::simulateSmartLeakAdvisorNotification }
                 val onTriggerBenchScenario = remember(viewModel) { viewModel::triggerBenchScenario }
+                val onSwitchToLan = remember(viewModel) { viewModel::switchToDiscoveredLan }
                 val onClearLogs = remember(viewModel) { viewModel::clearActivityLogs }
+
+                var showCloudSignInModal by remember { mutableStateOf(false) }
+                var authError by remember { mutableStateOf<String?>(null) }
+                var authInfoMessage by remember { mutableStateOf<String?>(null) }
+
+                LaunchedEffect(uiState.authUser.isSignedIn) {
+                    if (uiState.authUser.isSignedIn) {
+                        showCloudSignInModal = false
+                        authError = null
+                        authInfoMessage = null
+                    }
+                }
+
+                val onClearAuthFeedback = remember {
+                    {
+                        authError = null
+                        authInfoMessage = null
+                    }
+                }
+
+                val onEmailSignIn = remember(coroutineScope, viewModel) {
+                    { email: String, password: String ->
+                        authError = null
+                        authInfoMessage = null
+                        viewModel.setAuthLoading(true)
+                        onEmailPasswordSignInClicked(
+                            email = email,
+                            password = password,
+                            scope = coroutineScope,
+                            onAuthSuccess = {
+                                viewModel.setAuthLoading(false)
+                                showCloudSignInModal = false
+                                authError = null
+                                authInfoMessage = null
+                                viewModel.onAuthToast("Signed in to Firebase Cloud")
+                            },
+                            onAuthError = { err ->
+                                viewModel.setAuthLoading(false)
+                                authError = err
+                            }
+                        )
+                    }
+                }
+
+                val onForgotPassword = remember(coroutineScope, viewModel) {
+                    { email: String ->
+                        authError = null
+                        authInfoMessage = null
+                        viewModel.setAuthLoading(true)
+                        onForgotPasswordClicked(
+                            email = email,
+                            scope = coroutineScope,
+                            onResetSent = { msg ->
+                                viewModel.setAuthLoading(false)
+                                authInfoMessage = msg
+                                viewModel.onAuthToast(msg)
+                            },
+                            onResetError = { err ->
+                                viewModel.setAuthLoading(false)
+                                authError = err
+                            }
+                        )
+                    }
+                }
 
                 val onGoogleSignIn = remember(context, credentialManager, coroutineScope, viewModel) {
                     {
+                        authError = null
+                        authInfoMessage = null
                         viewModel.setAuthLoading(true)
                         onGoogleSignInClicked(
                             context = context,
@@ -189,10 +261,14 @@ class MainActivity : ComponentActivity() {
                             scope = coroutineScope,
                             onAuthSuccess = {
                                 viewModel.setAuthLoading(false)
+                                showCloudSignInModal = false
+                                authError = null
+                                authInfoMessage = null
                                 viewModel.onAuthToast("Signed in to Firebase Cloud")
                             },
                             onAuthError = { err ->
                                 viewModel.setAuthLoading(false)
+                                authError = err
                                 viewModel.onAuthToast("Google Sign-In failed: $err")
                             },
                             onAuthCancelled = {
@@ -209,16 +285,20 @@ class MainActivity : ComponentActivity() {
                             scope = coroutineScope,
                             onBeforeSignOut = { viewModel.prepareForSignOut() },
                             onSignOutComplete = {
+                                authError = null
+                                authInfoMessage = null
                                 viewModel.onAuthToast("Signed out of Firebase Cloud")
                             }
                         )
                     }
                 }
 
-                val onSmartAction = remember(viewModel, onGoogleSignIn) {
+                val onSmartAction = remember(viewModel) {
                     { action: SmartQuickAction ->
                         if (action == SmartQuickAction.GOOGLE_SIGN_IN) {
-                            onGoogleSignIn()
+                            authError = null
+                            authInfoMessage = null
+                            showCloudSignInModal = true
                         } else {
                             viewModel.executeSmartAction(action)
                         }
@@ -298,7 +378,8 @@ class MainActivity : ComponentActivity() {
                                     onEmergencyStop = onEmergencyStop,
                                     onSmartAction = onSmartAction,
                                     onOpenControls = { selectedTab = TAB_CONTROLS },
-                                    onOpenCalibration = { selectedTab = TAB_SETTINGS }
+                                    onOpenCalibration = { selectedTab = TAB_SETTINGS },
+                                    onSwitchToLan = onSwitchToLan
                                 )
 
                                 TAB_CONTROLS -> ControlsScreen(
@@ -325,6 +406,11 @@ class MainActivity : ComponentActivity() {
                                     onSaveDeviceId = onSaveDeviceId,
                                     onSaveEsp32AuthUid = onSaveEsp32AuthUid,
                                     onRunCloudLoopback = onRunCloudLoopback,
+                                    authError = authError,
+                                    authInfoMessage = authInfoMessage,
+                                    onEmailSignIn = onEmailSignIn,
+                                    onForgotPassword = onForgotPassword,
+                                    onClearAuthFeedback = onClearAuthFeedback,
                                     onGoogleSignIn = onGoogleSignIn,
                                     onGoogleSignOut = onGoogleSignOut,
                                     onSaveServerEndpoint = onSaveEndpoint,
@@ -337,7 +423,8 @@ class MainActivity : ComponentActivity() {
                                     onSimLiveFillProgress = onSimLiveFillProgress,
                                     onSimFailoverPill = onSimFailoverPill,
                                     onSimSmartLeakAdvisor = onSimSmartLeakAdvisor,
-                                    onTriggerBenchScenario = onTriggerBenchScenario
+                                    onTriggerBenchScenario = onTriggerBenchScenario,
+                                    onSwitchToLan = onSwitchToLan
                                 )
                             }
                         }
@@ -403,6 +490,23 @@ class MainActivity : ComponentActivity() {
                         onDismiss = viewModel::dismissFloatingBanner,
                         modifier = Modifier.align(Alignment.TopCenter)
                     )
+
+                    if (showCloudSignInModal && !uiState.authUser.isSignedIn) {
+                        CloudSignInDialog(
+                            isLoading = uiState.isAuthLoading,
+                            authError = authError,
+                            infoMessage = authInfoMessage,
+                            onEmailSignIn = onEmailSignIn,
+                            onForgotPassword = onForgotPassword,
+                            onGoogleSignIn = onGoogleSignIn,
+                            onClearFeedback = onClearAuthFeedback,
+                            onDismiss = {
+                                showCloudSignInModal = false
+                                authError = null
+                                authInfoMessage = null
+                            }
+                        )
+                    }
                 }
             }
         }

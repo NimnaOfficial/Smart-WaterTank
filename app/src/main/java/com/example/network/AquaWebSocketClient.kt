@@ -25,11 +25,13 @@ import java.util.concurrent.TimeUnit
 
 class AquaWebSocketClient : AquaTransport {
 
-    private val client = OkHttpClient.Builder()
-        .pingInterval(15, TimeUnit.SECONDS)
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .build()
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .pingInterval(15, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     private val connectionLock = Any()
 
@@ -71,7 +73,13 @@ class AquaWebSocketClient : AquaTransport {
             reconnectAttempts = 0
             activeEndpoint = cleanIp to serverPort
             _connectionState.value = ConnectionState.CONNECTING
-            connectInternalLocked(cleanIp, serverPort)
+            scope.launch {
+                synchronized(connectionLock) {
+                    if (!intentionalDisconnect && activeEndpoint == (cleanIp to serverPort)) {
+                        connectInternalLocked(cleanIp, serverPort)
+                    }
+                }
+            }
         }
     }
 

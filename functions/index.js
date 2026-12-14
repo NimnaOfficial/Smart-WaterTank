@@ -19,7 +19,9 @@ const { getMessaging } = require("firebase-admin/messaging");
 initializeApp();
 
 // Set your named Firestore database ID (matches app/src/main/res/values/firebase_applet_config.xml)
-const DATABASE_ID = process.env.FIRESTORE_DATABASE_ID || "(default)";
+const DATABASE_ID =
+  process.env.FIRESTORE_DATABASE_ID ||
+  "ai-studio-android-aquainte-2cc17597-d7fd-418e-ba8a-a99cb62acfee";
 
 exports.onAquaTelemetryTransition = onDocumentWritten(
   {

@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import com.example.data.local.AquaDatabase
 import com.example.data.local.NotificationEntity
 import com.example.data.models.ActiveLinkSource
+import com.example.data.models.ScadaSafetyEngine
 import com.example.data.models.TelemetryData
 import com.example.data.models.TransportMode
 import com.example.data.models.WatchdogState
@@ -51,11 +52,19 @@ class AquaScadaMonitorService : Service() {
     @Volatile
     private var lastCloudElapsedMs = 0L
     @Volatile
+    private var lastCloudConnectStartedElapsedMs = 0L
+    @Volatile
     private var lastLanElapsedMs = 0L
     @Volatile
     private var lanFailoverActive = false
     @Volatile
     private var lastTelemetry = TelemetryData()
+    @Volatile
+    private var lastServerCloudTelemetry: TelemetryData? = null
+    private var lastTransportMode: TransportMode? = null
+    private var lastCloudKey: String = ""
+    private var lastWsEndpoint: String = ""
+    private var lastAutoSavedIp: String = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -99,24 +108,54 @@ class AquaScadaMonitorService : Service() {
         monitorJob = scope.launch {
             launch {
                 prefsRepo.appConfig.collect { cfg ->
+                    val prevMode = lastTransportMode
                     latestConfig = cfg
                     if (!cfg.notifications.alwaysOnMonitorEnabled) {
                         stopSelf()
                         return@collect
                     }
+                    lastTransportMode = cfg.transportMode
                     when (cfg.transportMode) {
                         TransportMode.FIREBASE_CLOUD -> {
-                            firebaseClient?.connectDevice(cfg.deviceId, cfg.esp32AuthUid)
+                            val cloudKey = "${cfg.deviceId.trim()}|${cfg.esp32AuthUid.trim()}"
+                            if (cloudKey != lastCloudKey || prevMode != TransportMode.FIREBASE_CLOUD) {
+                                lastCloudKey = cloudKey
+                                lastWsEndpoint = ""
+                                lanFailoverActive = false
+                                wsClient.disconnect()
+                                lastServerCloudTelemetry = null
+                                lastCloudElapsedMs = 0L
+                                lastCloudConnectStartedElapsedMs = SystemClock.elapsedRealtime()
+                                firebaseClient?.connectDevice(cfg.deviceId, cfg.esp32AuthUid)
+                            }
                         }
                         TransportMode.LOCAL_WEBSOCKET -> {
-                            firebaseClient?.disconnect()
-                            if (cfg.serverIp.isNotBlank()) {
+                            if (prevMode != TransportMode.LOCAL_WEBSOCKET) {
+                                firebaseClient?.disconnect()
+                                lastCloudKey = ""
+                                lastServerCloudTelemetry = null
+                                lastCloudConnectStartedElapsedMs = 0L
+                                lanFailoverActive = false
+                            }
+                            val endpoint = "${cfg.serverIp.trim()}:${cfg.serverPort}"
+                            if (cfg.serverIp.isNotBlank() &&
+                                (endpoint != lastWsEndpoint || prevMode != TransportMode.LOCAL_WEBSOCKET)
+                            ) {
+                                lastWsEndpoint = endpoint
+                                lastLanElapsedMs = 0L
                                 wsClient.connect(cfg.serverIp, cfg.serverPort)
                             }
                         }
                         TransportMode.SIMULATOR -> {
-                            firebaseClient?.disconnect()
-                            wsClient.disconnect()
+                            if (prevMode != TransportMode.SIMULATOR) {
+                                firebaseClient?.disconnect()
+                                wsClient.disconnect()
+                                lastCloudKey = ""
+                                lastWsEndpoint = ""
+                                lastServerCloudTelemetry = null
+                                lastCloudConnectStartedElapsedMs = 0L
+                                lanFailoverActive = false
+                            }
                         }
                     }
                 }
@@ -125,11 +164,26 @@ class AquaScadaMonitorService : Service() {
             firebaseClient?.let { fb ->
                 launch {
                     fb.events.collect { evt ->
-                        if (evt is TransportEvent.CloudTelemetrySnapshot && !evt.isFromCache) {
+                        if (evt is TransportEvent.CloudTelemetrySnapshot) {
+                            val accepted = ScadaSafetyEngine.shouldAcceptCloudTelemetryForWatchdog(
+                                isFromCache = evt.isFromCache,
+                                previousServerTelemetry = lastServerCloudTelemetry,
+                                incoming = evt.telemetry
+                            )
+                            if (!accepted) return@collect
+                            lastServerCloudTelemetry = evt.telemetry
                             lastCloudElapsedMs = SystemClock.elapsedRealtime()
                             if (lanFailoverActive) {
                                 lanFailoverActive = false
                                 wsClient.disconnect()
+                            }
+                            val reportedIp = evt.telemetry.system.localIp.trim()
+                            if (ScadaSafetyEngine.isValidEsp32LocalIp(reportedIp) &&
+                                reportedIp != latestConfig.serverIp.trim() &&
+                                reportedIp != lastAutoSavedIp
+                            ) {
+                                lastAutoSavedIp = reportedIp
+                                prefsRepo.updateServerEndpoint(reportedIp, latestConfig.serverPort)
                             }
                             processBackgroundTelemetry(evt.telemetry, ActiveLinkSource.CLOUD_SYNC)
                         }
@@ -148,7 +202,7 @@ class AquaScadaMonitorService : Service() {
                 }
             }
 
-            // Watchdog & automatic Cloud -> LAN failover check every 3s (battery-friendly)
+            // Watchdog & automatic Cloud -> LAN failover check every 3s (adaptive 15s Cloud / 10s LAN)
             launch {
                 while (isActive) {
                     delay(3_000L)
@@ -158,17 +212,25 @@ class AquaScadaMonitorService : Service() {
                     val cloudAge = if (lastCloudElapsedMs > 0L) now - lastCloudElapsedMs else Long.MAX_VALUE
                     val lanAge = if (lastLanElapsedMs > 0L) now - lastLanElapsedMs else Long.MAX_VALUE
 
+                    val cloudStalled = lastCloudElapsedMs > 0L && cloudAge > ScadaSafetyEngine.CLOUD_WATCHDOG_MS
+                    val coldStartTimedOut = lastCloudElapsedMs == 0L &&
+                        lastCloudConnectStartedElapsedMs > 0L &&
+                        (now - lastCloudConnectStartedElapsedMs) >= ScadaSafetyEngine.CLOUD_CONNECT_FAILOVER_GRACE_MS
+
+                    val knownLanIp = lastTelemetry.system.localIp.ifBlank { cfg.serverIp }.trim()
                     if (cfg.transportMode == TransportMode.FIREBASE_CLOUD &&
-                        cloudAge > 10_000L &&
+                        (cloudStalled || coldStartTimedOut) &&
                         cfg.autoFailoverEnabled &&
-                        cfg.serverIp.isNotBlank() &&
+                        ScadaSafetyEngine.isValidEsp32LocalIp(knownLanIp) &&
                         !lanFailoverActive
                     ) {
                         lanFailoverActive = true
-                        wsClient.connect(cfg.serverIp, cfg.serverPort)
+                        wsClient.connect(knownLanIp, cfg.serverPort)
                     }
 
-                    val bothStale = cloudAge > 10_000L && lanAge > 10_000L && (lastCloudElapsedMs > 0L || lastLanElapsedMs > 0L)
+                    val cloudStaleForAlert = cloudAge > ScadaSafetyEngine.CLOUD_WATCHDOG_MS
+                    val lanStaleForAlert = lanAge > ScadaSafetyEngine.LAN_WATCHDOG_MS
+                    val bothStale = cloudStaleForAlert && lanStaleForAlert && (lastCloudElapsedMs > 0L || lastLanElapsedMs > 0L)
                     if (bothStale && !AquaNotificationBus.isAppInForeground) {
                         val latestSeen = maxOf(lastCloudElapsedMs, lastLanElapsedMs)
                         val staleSec = ((now - latestSeen) / 1000L).coerceAtLeast(10L)

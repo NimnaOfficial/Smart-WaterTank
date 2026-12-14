@@ -23,6 +23,8 @@ local.properties
 .env.local
 .env.*.local
 keystore.properties
+secrets.h
+firmware/**/secrets.h
 
 # Keystores & Private Certificates
 # Note: debug.keystore is generated automatically; never commit release keystores.

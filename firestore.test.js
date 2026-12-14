@@ -21,8 +21,8 @@ const emulatorPort = parseInt(emulatorPortStr, 10);
 function validTelemetry(overrides = {}) {
   return {
     levelPercent: 64.5,
-    distanceCm: 42.8,
-    waterDepthCm: 57.2,
+    distanceCm: 38.3,
+    waterDepthCm: 29.7,
     volumeLiters: 322.5,
     flowRateLpm: 4.8,
     sessionLiters: 18.4,
@@ -56,7 +56,7 @@ function validTelemetry(overrides = {}) {
 
 function validCalibrationMap(overrides = {}) {
   return {
-    tankHeightCm: 100,
+    tankHeightCm: 68,
     blindSpotCm: 22,
     tankCapacityLiters: 500,
     autoFillStartPct: 30,
