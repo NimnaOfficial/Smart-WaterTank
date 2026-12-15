@@ -1,0 +1,6 @@
+{
+  "summary":  "Implementation plan to add Firebase Email & Password Sign-In and Forgot Password alongside existing Google Sign-In in both the Settings Cloud Sync card and a Dashboard Sign-In modal.",
+  "updatedAt":  "2026-12-14T11:24:21.800359305Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}
