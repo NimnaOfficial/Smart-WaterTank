@@ -184,6 +184,27 @@ SemaphoreHandle_t stateMutex = nullptr;
 SemaphoreHandle_t logMutex   = nullptr;
 SystemData        sysData;
 
+/*/*
+ * =====================================================================
+ *  AquaIntel IoT v13.0 — Optional Local Secrets Header (Template)
+ *
+ *  HOW TO USE:
+ *    1. Copy this file to:  firmware/AquaIntel_IoT_v13/secrets.h
+ *    2. Fill in your 4 real credentials below.
+ *    3. secrets.h is gitignored automatically — never commit real
+ *       Wi-Fi passwords or Firebase device passwords to GitHub.
+ * =====================================================================
+ */
+#pragma once
+
+// 2.4 GHz Wi-Fi Network Credentials
+#define WIFI_SSID               "YOUR_WIFI_SSID"
+#define WIFI_PASSWORD           "YOUR_WIFI_PASSWORD"
+
+// Dedicated Firebase Email/Password account for the ESP32
+// (Paste its Firebase Auth UID into Android App -> Settings -> Paired ESP32 Auth UID)
+#define DEVICE_AUTH_EMAIL       "esp32-device@yourdomain.com"
+#define DEVICE_AUTH_PASSWORD    "YOUR_DEVICE_ACCOUNT_PASSWORD"*/
 // Dual-core safe ISR counter
 portMUX_TYPE      flowMux    = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t pulseCount = 0;
