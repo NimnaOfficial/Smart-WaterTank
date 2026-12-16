@@ -46,7 +46,7 @@
   #define WIFI_SSID               "YOUR_WIFI_SSID"              // Must be 2.4 GHz
 #endif
 #ifndef WIFI_PASSWORD
-  #define WIFI_PASSWORD           "YOUR_WIFI_PASSWORD"
+  #define WIFI_PASSWORD           "YOUR_WIFI_PASSW"
 #endif
 
 // Set to false for offline / Local LAN USB bench testing; true for Cloud Sync
