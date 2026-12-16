@@ -69,7 +69,12 @@
 #ifndef DEVICE_AUTH_PASSWORD
   #define DEVICE_AUTH_PASSWORD    "YOUR_DEVICE_ACCOUNT_PASSWORD"
 #endif
-
+// =====================================================================
+// 2. FINALIZED v13.0 HARDWARE PINOUT
+// =====================================================================
+// Active-LOW Relay Module (LOW = ON / Energized, HIGH = OFF)
+#define RELAY_ON        LOW
+#define RELAY_OFF       HIGH
 
 
 #define IN_VALVE_PIN    26    // Relay IN1: Inlet Solenoid Valve
@@ -250,32 +255,6 @@ void pushLog(const char* msg) {
     Serial.print("> ");
     Serial.println(msg);
   }
-}
-
-uint64_t getEpochMs() {
-  struct timeval tv;
-  gettimeofday(&tv, nullptr);
-  if (tv.tv_sec > 1700000000L) {
-    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
-  }
-  return (uint64_t)millis();
-}
-
-void saveCalibrationToNVS(const CalibrationConfig& c) {
-  prefs.begin("aquaintel", false);
-  prefs.putFloat("tankH",  c.tankHeightCm);
-  prefs.putFloat("blind",  c.blindSpotCm);
-  prefs.putFloat("capL",   c.tankCapacityLiters);
-  prefs.putFloat("fStart", c.autoFillStartPct);
-  prefs.putFloat("fStop",  c.autoFillStopPct);
-  prefs.end();
-}
-
-void saveLastCmdIdToNVS(const String& cmdId) {
-  if (cmdId.isEmpty()) return;
-  prefs.begin("aquaintel", false);
-  prefs.putString("lastCmd", cmdId);
-  prefs.end();
 }
 
 void loadPersistentStateFromNVS(SystemData& d) {
