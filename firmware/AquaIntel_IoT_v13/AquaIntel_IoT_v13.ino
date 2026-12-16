@@ -347,7 +347,7 @@ float computeMedian(const float* arr, int n) {
 
 // Returns raw distance in cm, or -1.0f on timeout/out-of-range
 float sampleUltrasonicCm() {
-  digitalWrite(TRIG_PIN, LOW);
+  digitalWrite(TRIG_PIN, OW);
   delayMicroseconds(3);
   digitalWrite(TRIG_PIN, HIGH);
   delayMicroseconds(20);  // 20us trigger pulse required by AJ-SR04T
