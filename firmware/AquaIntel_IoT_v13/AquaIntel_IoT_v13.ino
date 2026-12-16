@@ -335,6 +335,32 @@ float sampleUltrasonicCm() {
   return cm;
 }
 
+uint64_t getEpochMs() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec > 1700000000L) {
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
+  }
+  return (uint64_t)millis();
+}
+
+void saveCalibrationToNVS(const CalibrationConfig& c) {
+  prefs.begin("aquaintel", false);
+  prefs.putFloat("tankH",  c.tankHeightCm);
+  prefs.putFloat("blind",  c.blindSpotCm);
+  prefs.putFloat("capL",   c.tankCapacityLiters);
+  prefs.putFloat("fStart", c.autoFillStartPct);
+  prefs.putFloat("fStop",  c.autoFillStopPct);
+  prefs.end();
+}
+
+void saveLastCmdIdToNVS(const String& cmdId) {
+  if (cmdId.isEmpty()) return;
+  prefs.begin("aquaintel", false);
+  prefs.putString("lastCmd", cmdId);
+  prefs.end();
+}
+
 // =====================================================================
 // 8. UNIFIED COMMAND APPLIER (WS, FIRESTORE & SERIAL CLI)
 //    Returns true if EXECUTED, false if REJECTED by safety interlock
