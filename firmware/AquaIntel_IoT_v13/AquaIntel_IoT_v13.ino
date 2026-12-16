@@ -323,7 +323,7 @@ void triggerFaultLocked(const char* code, const char* msg) {
   sysData.relays.inValve  = false;
   sysData.relays.outValve = false;
   sysData.relays.pump     = false;
-  writeRelaysToHardware(sysData.relays);
+  writeRelayToHardware(sysData.relays);
   sysData.ackPushRequested = true;
 }
 
