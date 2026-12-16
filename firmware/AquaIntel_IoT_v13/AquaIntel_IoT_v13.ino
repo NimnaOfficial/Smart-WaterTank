@@ -298,7 +298,7 @@ void loadPersistentStateFromNVS(SystemData& d) {
     d.cal.autoFillStartPct = 30.0f;
     d.cal.autoFillStopPct  = 95.0f;
   }
-  d.lastAppliedCmdId = prefs.getString("lastCmd", "");
+  d.lastAppliedCmdId = prefs.getString("lastCd", "");
   prefs.end();
 }
 
