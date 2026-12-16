@@ -1,6 +1,6 @@
 /*
  * =====================================================================
- *  AquaIntel IoT v13.0 — Finalized Dual-Core Headless SCADA Firmware
+ *  AquaIntel IoT v130 — Finalized Dual-Core Headless SCADA Firmware
  *  100% Aligned with AquaIntel Android App & Hardened firestore.rules
  *
  *  Hardware Pinout:
